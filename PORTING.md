@@ -39,7 +39,9 @@ change here.
   `{"keyPrefix": "sage-followup-", "agents": ["code-review-sage-reviewer", "kirocrew"],
   "folder": "Sage Review", "memoryModes": ["persistent"]}`, which
   kirodotdev/KiroCrew#37492 adds to the built-in's own manifest for the follow-up
-  chat, see gap 1), `dependencies` (`commands: ["gh"]`), `platform`,
+  chat, see gap 1; and `githubCli`, the nine `gh` commands this app runs, which
+  Kiro Crew App Kit level 31 adds to the built-in's own manifest so the gateway
+  can run them for the app through `ctx.github_cli` without handing it the token), `dependencies` (`commands: ["gh"]`), `platform`,
   `defaultEnabled: false`, `skills`, and every display field. 
   `tests/test_manifest_contract.py` compares them with the built-in's manifest
   (`tests/fixtures/builtin-app.json`), because adoption refuses a manifest that
