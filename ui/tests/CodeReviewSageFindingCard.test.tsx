@@ -216,6 +216,14 @@ describe('design facets', () => {
     expect(screen.getByText('And a final one.')).toBeTruthy()
   })
 
+  it.each([
+    ['Japanese', '設計は妥当で、変更は小さく保たれています。'.repeat(8), '最後の文です。'],
+    ['Hindi', 'यह डिज़ाइन ठीक है और बदलाव छोटा रखा गया है। '.repeat(5), 'यह आख़िरी वाक्य है।'],
+  ])('splits a long %s blob at its own sentence marks', (_language, body, last) => {
+    renderRow({ solution_assessment: `${body}${last}` })
+    expect(screen.getByText(last)).toBeTruthy()
+  })
+
   it('does not treat an early colon in sentence-fallback prose as a label', () => {
     // A label column is only right for real facet lines. Prose like "The API
     // returns 404: …" is a sentence, and bolding the clause before the colon into

@@ -90,9 +90,12 @@ function designFacets(value: string): { lines: string[]; labeled: boolean } {
   const s = value.trim()
   const lines = s.split('\n').map((l) => l.replace(/^[\s\-•]+/, '').trim()).filter(Boolean)
   if (lines.length <= 1 && s.length > 160) {
-    // A terminator is a boundary only at a word gap: `[.!?](?=\S)` keeps the
-    // period inside `src/foo.py` and `v2.0` instead of fragmenting the token.
-    const sentences = (s.match(/(?:[^.!?]|[.!?](?=\S))+[.!?]*/g) ?? [])
+    // A Latin terminator is a boundary only at a word gap: `[.!?](?=\S)` keeps
+    // the period inside `src/foo.py` and `v2.0` instead of fragmenting the token.
+    // The CJK 。！？, the danda ।॥, the Arabic question mark ؟ and the Urdu full
+    // stop ۔ never occur inside a word, so each ends a sentence with or without a
+    // following space, as `_SENTENCE_END` in `sage_lib/report.py` splits them.
+    const sentences = (s.match(/(?:[^.!?。！？।॥؟۔]|[.!?](?=\S))+[.!?。！？।॥؟۔]*/g) ?? [])
       .map((seg) => seg.trim())
       .filter(Boolean)
     return { lines: sentences, labeled: false }

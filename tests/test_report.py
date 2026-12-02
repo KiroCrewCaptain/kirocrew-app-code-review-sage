@@ -306,6 +306,29 @@ class TestBuildRender(unittest.TestCase):
         # A short single line is kept intact (no over-splitting).
         self.assertEqual(RP._design_facets("Short note."), (["Short note."], True))
 
+    def test_legacy_prose_splits_at_a_non_latin_sentence_end(self):
+        # A Japanese or Hindi assessment ends its sentences at 。 or at the danda,
+        # with or without a space after, and splits there the way English splits
+        # at ". ".
+        sentences = {
+            "japanese": [
+                "この修正は呼び出しの前に長さの検査を加えて、報告されたクラッシュを解消します。",
+                "ただし共有カウンターに競合が生じ、高負荷のときにイベントが失われることがあります。",
+                "ロックを使わないカウンターにすれば、この退行は完全に避けられます。",
+                "変更の範囲は小さく既存のテストはすべて通りますが、競合を再現するテストはまだありません。",
+                "マージの前にそのテストを追加してください。",
+            ],
+            "hindi": [
+                "यह सुधार कॉल से पहले लंबाई की जाँच जोड़कर बताई गई क्रैश को ठीक करता है।",
+                "लेकिन यह साझा काउंटर पर एक सूक्ष्म रेस लाता है जो लोड में इवेंट गिरा सकता है।",
+                "लॉक-मुक्त काउंटर इस गिरावट से पूरी तरह बच जाएगा।",
+            ],
+        }
+        for language, gap in (("japanese", ""), ("hindi", " ")):
+            blob = gap.join(sentences[language])
+            self.assertGreater(len(blob), 160, language)
+            self.assertEqual(RP._design_facets(blob), (sentences[language], False), language)
+
     def test_html_design_facets_render_as_labeled_lines(self):
         rec = _rec("CR-FAC", risk="medium", blast="MEDIUM", yellow=1, title="fix")
         rec["phase1"]["solution_assessment"] = (
