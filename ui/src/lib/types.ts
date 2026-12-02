@@ -1,7 +1,7 @@
 // Shared types for Code Review Sage.
 //
 // A "thread" in the UI is a RUN on the backend: one review of one or more pull
-// requests, with its own private results + report. Several can be live at once.
+// requests, with its own private results + report. Runs execute one at a time.
 
 /** Terminal + live states a run can be in (backend ``run["status"]``). */
 export type RunStatus =

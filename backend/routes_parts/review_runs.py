@@ -92,8 +92,8 @@ async def _run_review_bg(run: dict, changes: list[str]) -> None:
             # Bracket the batch: begin_batch() lazily spawns the ONE shared runtime;
             # end_batch() (in finally) kills it once this run's reviews all drain — so
             # the subprocess (and its memory) lives exactly as long as the batch. The
-            # holder is reference-counted, so overlapping runs share one runtime and the
-            # last one out tears it down.
+            # holder is reference-counted, so a run and a concurrent learning merge or
+            # comment post share one runtime and the last one out tears it down.
             #
             # Runtime preflight, read ONCE and reused: when the host cannot spawn a
             # reviewer (no kiro-cli, ACP runtime unimportable) the batch is never
@@ -593,7 +593,7 @@ async def _handle_runs(request: web.Request) -> web.Response:
         pool = review_pool.pool_stats()
         if not pool.get("runtime_alive"):
             # With no batch in flight the pool's own cap is a default or the last
-            # batch's; the next review runs at the configured one, so show that.
+            # batch's; the next batch uses the configured one, so show that.
             # It reads config.json, hence off the loop.
             pool["max"] = await asyncio.to_thread(review_pool.effective_max_concurrent)
     except Exception:  # pragma: no cover - defensive

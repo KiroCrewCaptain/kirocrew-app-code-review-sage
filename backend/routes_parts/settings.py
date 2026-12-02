@@ -132,9 +132,8 @@ def _write_review_section(patch: dict) -> dict:
             cleaned = [str(n) for n in ns if str(n) in avail]
             review["active_namespaces"] = cleaned or ["default"]
     if "max_concurrent" in patch:
-        # How many reviews run at once on the shared runtime. Clamped to
-        # [1, MAX_CONCURRENT_CEIL] so "review all" can fan out without letting a
-        # user set an unbounded value that would saturate the host.
+        # Width of the shared pool, clamped to [1, MAX_CONCURRENT_CEIL] so an
+        # unbounded value cannot saturate the host.
         try:
             mc = int(patch["max_concurrent"])
         except (TypeError, ValueError):

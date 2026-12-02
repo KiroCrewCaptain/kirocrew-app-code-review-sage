@@ -434,7 +434,7 @@
         }
       },
       "manifest": {
-        "configuration_1": "Install and authenticate the gh CLI on the gateway host, add a repository, then choose the review model, reasoning effort, and concurrency in Settings.",
+        "configuration_1": "Install and authenticate the gh CLI on the gateway host, add a repository, then choose the review model and reasoning effort in Settings.",
         "description": "Deep-reviews GitHub pull requests and tells you which changes actually deserve your attention. Each pull request is reviewed in its own isolated agent session that covers every changed file, weighted by how much blast radius it carries, and rolled up into a prioritized Focus Report. Findings are read in the app and staged as a draft GitHub review only when you publish them or turn on automatic posting, and the reviewer keeps learning your repository's real standards from shipped fixes and past review comments.",
         "display_name": "Code Review Sage",
         "highlight_1": "Focus Report ranks changes by blast radius so the risky files get read first",
@@ -472,9 +472,10 @@
           "default_agent_config": "Default (agent config)",
           "default_model_provider": "Default (model / provider)",
           "higher_effort_finds_more_costs_more_and_takes_lo": "Higher effort finds more, costs more, and takes longer per pull\n                    request. Default lets the model or provider decide.",
-          "how_many_pull_requests_are_reviewed_in_parallel": "How many pull requests are reviewed in parallel on the shared\n                    worker runtime. This is the real limit on review throughput —\n                    several review threads can be open at the same time, but they\n                    all draw from this budget.",
           "loading_settings": "Loading settings…",
           "model": "Model",
+          "one_at_a_time": "One at a time",
+          "pull_requests_are_reviewed_one_at_a_time_and_a_s": "Pull requests are reviewed one at a time, and a second review waits for the first. Reviewers share one working folder, and running them together could attach one pull request's findings to another.",
           "reasoning_effort": "Reasoning effort",
           "review_model": "Review model",
           "reviews_at_once": "Reviews at once",
@@ -487,7 +488,7 @@
         "drag_to_resize": "Drag to resize",
         "resize_sidebar": "Resize sidebar",
         "select_a_review_to_see_its_progress_and_report": "Select a review to see its progress and report.",
-        "start_a_new_one_several_can_run_at_once": "Start a new one — several can run at the same time."
+        "start_a_new_one_it_waits_for_any_review_already": "Start a new one. It waits for any review already running."
       }
     },
     "issueRadar": {

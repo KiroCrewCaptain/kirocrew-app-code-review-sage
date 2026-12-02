@@ -401,7 +401,7 @@
         }
       },
       "manifest": {
-        "configuration_1": "在网关主机上安装并认证 gh CLI，添加仓库，然后在设置中选择审查模型、推理强度和并发数。",
+        "configuration_1": "在网关主机上安装并认证 gh CLI，添加仓库，然后在设置中选择审查模型和推理强度。",
         "description": "深度审查 GitHub 拉取请求，告诉你哪些改动真正值得关注。每个拉取请求都在各自独立的代理会话里审查，覆盖所有改动过的文件，按影响范围加权，最后按优先级汇总成一份 Focus Report。发现在应用内阅读，只有在你发布或开启自动发布时才会暂存为 GitHub 草稿审查；审查者还会从已上线的修复和过往审查评论里，不断学习仓库真正的标准。",
         "display_name": "Code Review Sage",
         "highlight_1": "Focus Report 按影响范围给改动排序，风险高的文件先读",
@@ -436,9 +436,10 @@
           "default_agent_config": "默认（代理配置）",
           "default_model_provider": "默认（模型 / 提供方）",
           "higher_effort_finds_more_costs_more_and_takes_lo": "投入越多，发现越多，花费也越高，每个 pull request 耗时也更长。选默认时由模型或提供方决定。",
-          "how_many_pull_requests_are_reviewed_in_parallel": "在共享的 worker 运行时上并行评审多少个 pull request。这是评审吞吐量的真正上限——可以同时开着多个评审话题，但它们都从这份预算里取。",
           "loading_settings": "正在加载设置……",
           "model": "模型",
+          "one_at_a_time": "一次一个",
+          "pull_requests_are_reviewed_one_at_a_time_and_a_s": "pull request 逐个评审，第二个评审会等第一个完成。评审者共用一个工作文件夹，同时运行可能会把一个 pull request 的发现归到另一个上。",
           "reasoning_effort": "推理强度",
           "review_model": "评审模型",
           "reviews_at_once": "同时进行的评审数",
@@ -451,7 +452,7 @@
         "drag_to_resize": "拖动以调整大小",
         "resize_sidebar": "调整侧边栏大小",
         "select_a_review_to_see_its_progress_and_report": "选一次评审，查看它的进度和报告。",
-        "start_a_new_one_several_can_run_at_once": "发起一个新的——可以同时跑好几个。"
+        "start_a_new_one_it_waits_for_any_review_already": "发起一个新的。它会等正在运行的评审结束。"
       }
     },
     "issueRadar": {

@@ -1,9 +1,8 @@
-// Settings: what model reviews, how hard it thinks, how many run at once.
+// Settings: what model reviews and how hard it thinks.
 //
 // Replaces the old <details> disclosure with a proper view. Every control writes
 // through immediately (there is no Save button to forget), and each one says what
-// it actually affects — "Concurrency: 5" means nothing without the sentence under
-// it.
+// it actually affects.
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Loader2, Settings as SettingsIcon } from 'lucide-react'
 
@@ -21,8 +20,8 @@ function Field({ label, hint, children }: {
   return (
     <div className="pb-4 mb-4 border-b border-border last:border-b-0 last:mb-0 last:pb-0">
       <div className="flex items-center justify-between gap-4 flex-wrap">
-        {/* Not a <label>: the control lives in `children` and already carries its
-            own aria-label, so a label element here would have nothing to bind to. */}
+        {/* Not a <label>: a control in `children` carries its own aria-label, so
+            a label element here would have nothing to bind to. */}
         <span className="text-[13px] font-semibold text-text">{label}</span>
         {children}
       </div>
@@ -107,18 +106,11 @@ export default function SettingsView() {
 
             <Field
               label={i18nT('apps.codeReviewSage.views.settingsView.reviews_at_once')}
-              hint={i18nT('apps.codeReviewSage.views.settingsView.how_many_pull_requests_are_reviewed_in_parallel')}
+              hint={i18nT('apps.codeReviewSage.views.settingsView.pull_requests_are_reviewed_one_at_a_time_and_a_s')}
             >
-              <SimpleSelect
-                aria-label={i18nT('apps.codeReviewSage.views.settingsView.reviews_at_once')}
-                options={Array.from(
-                  { length: data.max_concurrent_max ?? 30 },
-                  (_, i) => String(i + 1),
-                )}
-                value={String(s.max_concurrent ?? 5)}
-                onChange={(v) => saveMut.mutate({ max_concurrent: Number(v) })}
-                className={SELECT_CLASS}
-              />
+              <span className="text-[12.5px] text-text">
+                {i18nT('apps.codeReviewSage.views.settingsView.one_at_a_time')}
+              </span>
             </Field>
           </div>
         )}

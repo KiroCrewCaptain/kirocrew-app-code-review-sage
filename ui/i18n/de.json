@@ -434,7 +434,7 @@
         }
       },
       "manifest": {
-        "configuration_1": "Installiere und authentifiziere die gh-CLI auf dem Gateway-Host, füge ein Repository hinzu und wähle dann in den Einstellungen Review-Modell, Reasoning-Aufwand und Parallelität.",
+        "configuration_1": "Installiere und authentifiziere die gh-CLI auf dem Gateway-Host, füge ein Repository hinzu und wähle dann in den Einstellungen Review-Modell und Reasoning-Aufwand.",
         "description": "Prüft Pull Requests auf GitHub in der Tiefe und sagt dir, welche Änderungen wirklich deine Aufmerksamkeit verdienen. Jeder Pull-Request wird in einer eigenen, isolierten Agentensitzung überprüft, die jede geänderte Datei abdeckt, nach ihrer möglichen Wirkungsbreite gewichtet und zu einem priorisierten Fokusbericht zusammengefasst. Ergebnisse liest du in der App; als Entwurf einer Überprüfung auf GitHub werden sie nur vorbereitet, wenn du sie veröffentlichst oder automatisches Posten aktivierst, und der Prüfer lernt fortlaufend die echten Standards deines Repositorys aus ausgelieferten Korrekturen und früheren Review-Kommentaren.",
         "display_name": "Code Review Sage",
         "highlight_1": "Der Fokusbericht sortiert Änderungen nach Wirkungsbreite, damit die riskanten Dateien zuerst gelesen werden",
@@ -472,9 +472,10 @@
           "default_agent_config": "Standard (Agent-Konfiguration)",
           "default_model_provider": "Standard (Modell / Provider)",
           "higher_effort_finds_more_costs_more_and_takes_lo": "Mehr Aufwand findet mehr, kostet mehr und dauert länger pro Pull-Request. Bei Standard entscheidet das Modell oder der Provider.",
-          "how_many_pull_requests_are_reviewed_in_parallel": "Wie viele Pull-Requests parallel auf der gemeinsamen Worker-Runtime reviewt werden. Das ist die eigentliche Grenze für den Review-Durchsatz — mehrere Review-Threads können gleichzeitig offen sein, aber sie schöpfen alle aus diesem Budget.",
           "loading_settings": "Einstellungen werden geladen…",
           "model": "Modell",
+          "one_at_a_time": "Einzeln",
+          "pull_requests_are_reviewed_one_at_a_time_and_a_s": "Pull-Requests werden einzeln reviewt, und ein zweites Review wartet auf das erste. Die Reviewer teilen sich einen Arbeitsordner, und liefen sie gleichzeitig, könnten die Befunde eines Pull-Requests einem anderen zugeordnet werden.",
           "reasoning_effort": "Reasoning-Aufwand",
           "review_model": "Review-Modell",
           "reviews_at_once": "Reviews gleichzeitig",
@@ -487,7 +488,7 @@
         "drag_to_resize": "Zum Ändern der Größe ziehen",
         "resize_sidebar": "Größe der Seitenleiste ändern",
         "select_a_review_to_see_its_progress_and_report": "Wähle ein Review, um seinen Fortschritt und Bericht zu sehen.",
-        "start_a_new_one_several_can_run_at_once": "Starte ein neues — mehrere können gleichzeitig laufen."
+        "start_a_new_one_it_waits_for_any_review_already": "Starte ein neues. Es wartet, bis ein laufendes Review fertig ist."
       }
     },
     "issueRadar": {

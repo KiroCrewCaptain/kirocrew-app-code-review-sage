@@ -6,7 +6,7 @@ rather than a pool of per-worker ``AcpClient`` processes. Design:
 
   * **One runtime per batch** — lazily ``spawn()``ed on the first task of a batch
     and ``kill()``ed when the batch drains (see ``_BatchRuntimeHolder``). One
-    subprocess serves all concurrent reviews; teardown reclaims all memory.
+    subprocess serves all concurrent sessions; teardown reclaims all memory.
   * **One session per task** — each dispatch (gate / deep / follow-up / post)
     gets its own ``AcpSessionHandle`` (distinct ``sessionId``), ``destroy()``ed on
     completion, so one review never leaks context into another. No process respawn.
@@ -14,8 +14,8 @@ rather than a pool of per-worker ``AcpClient`` processes. Design:
     ``sage_lib/followup.py``); the session itself is terminated like any other.
   * **Bounded concurrency** — a semaphore of width ``review.max_concurrent``
     (default 5, ceiling ``MAX_CONCURRENT_CEIL`` = 30) caps in-flight sessions.
-    Because it is a single process, raising concurrency (e.g. to review all open
-    PRs) costs sessions, not subprocesses.
+    The app's review route runs one review at a time, so the width bounds a
+    review overlapping other pool work, never reviews against each other.
   * **Auto-approval + audit** — the reviewer runs the ``gh`` CLI + shell, so each
     tool permission is auto-approved; and because the runtime layer has no
     ``audit_source``, the pool emits its own per-tool SEL audit.
@@ -386,8 +386,8 @@ def _is_abnormal_stop(reason: str) -> bool:
 
 
 # ── Tunables (resource limits live here for easy future updates) ──
-MAX_CONCURRENT = 5        # default max reviews running at once (config: review.max_concurrent)
-MAX_CONCURRENT_CEIL = 30  # hard ceiling — "review all" can raise concurrency up to here
+MAX_CONCURRENT = 5        # default max pool sessions at once (config: review.max_concurrent)
+MAX_CONCURRENT_CEIL = 30  # hard ceiling on review.max_concurrent
 MAX_STARTING = 2          # (legacy) retained for back-compat stats; single runtime has no cold-start throttle
 DEFAULT_TASK_TIMEOUT = 5400.0   # 90 min per review turn. The single-pass review
 #   is ONE heavier turn (design + all code dimensions) that replaces up to 5 old
@@ -432,15 +432,13 @@ def _get_review_settings() -> dict:
 
 
 def effective_max_concurrent() -> int:
-    """Configured max concurrent reviews (config: ``review.max_concurrent``).
+    """Configured max concurrent pool sessions (config: ``review.max_concurrent``).
 
     Because all reviews multiplex onto a single shared ``AcpRuntime`` (one
     subprocess), concurrency is a plain semaphore width rather than a bound on
     process count, except on a backend that runtime does not serve, where each
     in-flight task is its own process. Defaults to ``MAX_CONCURRENT`` (5) and is
-    clamped to ``[1, MAX_CONCURRENT_CEIL]`` so a "review all open PRs" batch can
-    fan out (up to 30) without an operator editing code, but can never be set
-    unbounded."""
+    clamped to ``[1, MAX_CONCURRENT_CEIL]`` so it can never be set unbounded."""
     try:
         cfg = store.load_config()
         val = int((cfg.get("review") or {}).get("max_concurrent", MAX_CONCURRENT))
@@ -700,7 +698,7 @@ class ReviewPool:
 
     Replaces the former pool of ``AcpClient`` subprocesses (one process per
     worker + a full process respawn between CRs). Now a single kiro-cli subprocess
-    serves every concurrent review; per-task isolation is a distinct ``sessionId``
+    serves every concurrent session; per-task isolation is a distinct ``sessionId``
     (created + ``destroy()``ed per task, so no context leaks between reviews), and
     the whole runtime is torn down when the batch drains (see ``_BatchRuntimeHolder``).
 
