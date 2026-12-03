@@ -30,7 +30,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import stat
 import sys
 import threading
@@ -236,7 +235,14 @@ def delete_namespace(name: str, root: Path | None = None) -> dict:
         return {"ok": False, "error": f"refusing to delete out-of-tree path for {name!r}"}
     if not ns_path.is_dir():
         return {"ok": False, "error": f"namespace {name!r} does not exist"}
-    shutil.rmtree(ns_path)
+    try:
+        store.remove_tree(
+            ns_path, retry_hint="Close the program that has it open, then delete it again."
+        )
+    except PermissionError as exc:
+        # A file held past the retry: the dir stays and a second delete can finish.
+        # Answered, not raised, so the namespace route still writes its audit line.
+        return {"ok": False, "error": str(exc)}
     return {"ok": True, "deleted": name}
 
 

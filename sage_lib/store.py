@@ -27,6 +27,7 @@ import argparse
 import contextlib
 import errno
 import json
+import logging
 import os
 import re
 import shutil
@@ -77,6 +78,23 @@ if _loads_user_json is None:  # pragma: no cover - standalone fallback
 # The by-name publish's Windows sharing-violation retry, same guard shape:
 # standalone renames once, as it did before.
 _replace = _host.attr("kiro_crew.atomic_write", "replace_with_retry") or os.replace
+
+# The user-initiated tree deletes' Windows sharing-violation retry, same guard
+# shape: standalone removes once with ``shutil.rmtree``, as before.
+_runtime_remove_with_retry = _host.attr("kiro_crew.platform_compat", "remove_with_retry")
+
+
+def remove_tree(path: Path, *, retry_hint: str) -> None:
+    """Remove the directory tree at *path*, waiting out a briefly held Windows file.
+
+    Through the gateway's ``remove_with_retry`` (about three seconds for WinError
+    32/33, then a ``PermissionError`` naming the held file and *retry_hint*). A
+    thread that runs an event loop gets no wait, and POSIX never needed one.
+    """
+    if _runtime_remove_with_retry is not None:
+        _runtime_remove_with_retry(path, retry_hint=retry_hint)
+    else:
+        shutil.rmtree(path)
 
 
 def _open_creating(name: str, flags: int, mode: int, dir_fd: int | None = None) -> int:
@@ -856,9 +874,12 @@ def remove_run_dir(run_id: str, root: Path | None = None) -> bool:
     if not rd.exists():
         return False
     try:
-        shutil.rmtree(rd)
+        remove_tree(rd, retry_hint="Close the program that has it open, then try again.")
         return True
-    except OSError:  # pragma: no cover - defensive
+    except OSError as exc:
+        # The contract is "never raises", so the failure is logged, not dropped:
+        # a file held past the retry leaves the dir for the next reap to finish.
+        logging.getLogger(__name__).warning("could not remove run dir %s: %s", rd, exc)
         return False
 
 

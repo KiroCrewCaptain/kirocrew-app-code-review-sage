@@ -81,6 +81,40 @@ class TestNamespaceManagement(unittest.TestCase):
         self.assertTrue(L.delete_namespace("temp", self.root)["ok"])
         self.assertNotIn("temp", L.list_namespaces(self.root))
 
+    def test_delete_namespace_waits_out_a_file_held_open_briefly(self):
+        # Windows WinError 32 once, then free; modelled by ``winerror`` on any OS.
+        L.create_namespace("temp", self.root)
+        real_rmtree = shutil.rmtree
+        calls = []
+
+        def held_once(path, *a, **k):
+            calls.append(path)
+            if len(calls) == 1:
+                exc = PermissionError(13, "held", str(path))
+                exc.winerror = 32
+                raise exc
+            return real_rmtree(path, *a, **k)
+
+        with patch("shutil.rmtree", side_effect=held_once):
+            self.assertTrue(L.delete_namespace("temp", self.root)["ok"])
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("temp", L.list_namespaces(self.root))
+
+    def test_delete_namespace_held_past_the_retry_answers_not_ok_and_keeps_it(self):
+        L.create_namespace("temp", self.root)
+
+        def always_held(path, *a, **k):
+            exc = PermissionError(13, "held", str(path))
+            exc.winerror = 32
+            raise exc
+
+        with patch("shutil.rmtree", side_effect=always_held), patch("time.sleep"):
+            res = L.delete_namespace("temp", self.root)  # answers, never raises
+        self.assertFalse(res["ok"])
+        self.assertIn("held open by another process", res["error"])
+        self.assertIn("temp", L.list_namespaces(self.root))
+        self.assertTrue(L.delete_namespace("temp", self.root)["ok"])  # a later delete finishes
+
     def test_cannot_delete_default(self):
         self.assertFalse(L.delete_namespace("default", self.root)["ok"])
 

@@ -20,6 +20,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from code_review_sage.sage_lib import report as RP  # noqa: N812
 from code_review_sage.sage_lib import results
@@ -182,6 +183,45 @@ class TestRunDirLifecycle(_RootTest):
             self.assertFalse(store.remove_run_dir("run-a", self.root))
         except Exception as e:  # noqa: BLE001 - the whole point is that it must not raise
             self.fail(f"remove_run_dir raised on a missing run: {e!r}")
+
+    def test_remove_run_dir_waits_out_a_file_held_open_briefly(self):
+        # Windows: a file another program holds open raises WinError 32 on the
+        # first delete and lets go a moment later. ``remove_with_retry`` keys on
+        # ``winerror``, not on the OS, so the hold is modelled the same on POSIX.
+        store.ensure_run_layout("run-a", self.root)
+        (store.run_dir("run-a", self.root) / "results" / "held.json").write_text("{}")
+        real_rmtree = shutil.rmtree
+        calls = []
+
+        def held_once(path, *a, **k):
+            calls.append(path)
+            if len(calls) == 1:
+                exc = PermissionError(13, "held", str(path))
+                exc.winerror = 32
+                raise exc
+            return real_rmtree(path, *a, **k)
+
+        with mock.patch("shutil.rmtree", side_effect=held_once):
+            self.assertTrue(store.remove_run_dir("run-a", self.root))
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(store.run_dir("run-a", self.root).exists())
+
+    def test_remove_run_dir_held_past_the_retry_keeps_the_dir_and_returns_false(self):
+        store.ensure_run_layout("run-a", self.root)
+
+        def always_held(path, *a, **k):
+            exc = PermissionError(13, "held", str(path))
+            exc.winerror = 32
+            raise exc
+
+        with mock.patch("shutil.rmtree", side_effect=always_held), \
+                mock.patch("time.sleep"), \
+                self.assertLogs(store.__name__, level="WARNING") as logs:
+            self.assertFalse(store.remove_run_dir("run-a", self.root))
+        # Logged, not swallowed: the held file is named.
+        self.assertIn("held open by another process", logs.output[0])
+        self.assertTrue(store.run_dir("run-a", self.root).exists())
+        self.assertTrue(store.remove_run_dir("run-a", self.root))  # a later delete finishes
 
     def test_list_run_ids_reflects_on_disk_dirs(self):
         self.assertEqual(store.list_run_ids(self.root), [])
