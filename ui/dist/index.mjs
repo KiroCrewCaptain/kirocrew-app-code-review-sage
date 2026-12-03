@@ -4866,7 +4866,11 @@ function DraftReviewActions({ url, draftDelivered, expectedReviewId = "" }) {
 	const [done, setDone] = useState(null);
 	const [confirming, setConfirming] = useState(null);
 	const { data, isLoading, error, refetch, isFetching } = useQuery({
-		queryKey: ["code-review-sage-draft", url],
+		queryKey: [
+			"code-review-sage-draft",
+			url,
+			expectedReviewId
+		],
 		queryFn: () => sourceApi.pullRequestPendingReview(url),
 		retry: false
 	});
@@ -4881,7 +4885,7 @@ function DraftReviewActions({ url, draftDelivered, expectedReviewId = "" }) {
 	useEffect(() => {
 		setDone(null);
 		setConfirming(null);
-	}, [url]);
+	}, [url, expectedReviewId]);
 	if (isLoading) return null;
 	const err = (publishMut.isError ? pullRequestErrorDetails(publishMut.error) : null)?.message ?? "";
 	const supersededDraft = draftDelivered && !!data && (!expectedReviewId || data.reviewId !== expectedReviewId);
