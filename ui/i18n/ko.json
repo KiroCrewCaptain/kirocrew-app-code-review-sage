@@ -401,7 +401,7 @@
         }
       },
       "manifest": {
-        "configuration_1": "게이트웨이 호스트에 gh CLI를 설치하고 인증한 뒤 저장소를 추가하세요. 이후 설정에서 리뷰 모델, 추론 수준, 동시 실행 수를 선택하세요.",
+        "configuration_1": "게이트웨이 호스트에 gh CLI를 설치하고 인증한 뒤 저장소를 추가하세요. 이후 설정에서 리뷰 모델과 추론 수준을 선택하세요.",
         "description": "GitHub pull request를 심층 리뷰하고 실제로 주의를 기울일 가치가 있는 변경 사항을 알려 줍니다. 각 풀 리퀘스트는 변경된 모든 파일을 다루는 격리된 에이전트 세션에서 리뷰되고, 영향 범위에 따라 가중치가 매겨져 우선순위가 정해진 포커스 리포트로 정리됩니다. 발견 사항은 앱에서 읽으며, 사용자가 게시하거나 자동 게시를 켤 때만 초안 GitHub 리뷰로 준비되고, 리뷰어는 반영된 수정과 과거 리뷰 댓글에서 저장소의 실제 기준을 계속 학습합니다.",
         "display_name": "Code Review Sage",
         "highlight_1": "포커스 리포트가 영향 범위에 따라 변경 사항의 순위를 매겨 위험한 파일부터 읽게 합니다",
@@ -436,9 +436,10 @@
           "default_agent_config": "기본값 (에이전트 설정)",
           "default_model_provider": "기본값 (모델 / 제공자)",
           "higher_effort_finds_more_costs_more_and_takes_lo": "강도를 높이면 더 많이 찾아내지만 비용이 늘고 풀 리퀘스트당 시간도\n 길어집니다. 기본값은 모델 또는 제공자가 결정합니다.",
-          "how_many_pull_requests_are_reviewed_in_parallel": "공유 워커 런타임에서 동시에 리뷰할 풀 리퀘스트 수입니다. 이것이\n 리뷰 처리량의 실질적인 상한입니다 — 여러 리뷰 스레드를 동시에\n 열어 둘 수 있지만, 모두 이\n 한도에서 함께 가져다 씁니다.",
           "loading_settings": "설정을 불러오고 있습니다…",
           "model": "모델",
+          "one_at_a_time": "한 번에 하나씩",
+          "pull_requests_are_reviewed_one_at_a_time_and_a_s": "풀 리퀘스트는 하나씩 리뷰되며, 두 번째 리뷰는 첫 번째가 끝날 때까지 기다립니다. 리뷰어가 작업 폴더 하나를 함께 쓰기 때문에 동시에 실행하면 한 풀 리퀘스트의 지적 사항이 다른 풀 리퀘스트에 붙을 수 있습니다.",
           "reasoning_effort": "추론 강도",
           "review_model": "리뷰 모델",
           "reviews_at_once": "동시 리뷰 수",
@@ -451,7 +452,7 @@
         "drag_to_resize": "끌어서 크기 조절",
         "resize_sidebar": "사이드바 크기 조절",
         "select_a_review_to_see_its_progress_and_report": "리뷰를 선택하면 진행 상황과 보고서가 표시됩니다.",
-        "start_a_new_one_several_can_run_at_once": "새로 시작하세요 — 여러 개를 동시에 실행할 수 있습니다."
+        "start_a_new_one_it_waits_for_any_review_already": "새로 시작하세요. 이미 실행 중인 리뷰가 있으면 끝날 때까지 기다립니다."
       }
     },
     "issueRadar": {

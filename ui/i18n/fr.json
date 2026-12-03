@@ -467,7 +467,7 @@
         }
       },
       "manifest": {
-        "configuration_1": "Installe et authentifie la CLI gh sur l'hôte de la passerelle, ajoute un dépôt, puis choisis dans les paramètres le modèle de revue, l'effort de raisonnement et la concurrence.",
+        "configuration_1": "Installe et authentifie la CLI gh sur l'hôte de la passerelle, ajoute un dépôt, puis choisis dans les paramètres le modèle de revue et l'effort de raisonnement.",
         "description": "Examine en profondeur les pull requests GitHub et te dit quelles modifications méritent vraiment ton attention. Chaque pull request est relue dans sa propre session d’agent isolée qui couvre tous les fichiers modifiés, pondérés par l’ampleur de son rayon d’impact, puis consolidé dans un rapport de focus priorisé. Les conclusions se lisent dans l’application et ne sont préparées sous forme de revue GitHub en brouillon que lorsque tu les publies ou actives la publication automatique, et le relecteur continue d’apprendre les vraies normes de ton dépôt à partir des correctifs livrés et des commentaires de revue passés.",
         "display_name": "Code Review Sage",
         "highlight_1": "Le rapport de focus classe les modifications par rayon d’impact, pour lire d’abord les fichiers risqués",
@@ -508,9 +508,10 @@
           "default_agent_config": "Par défaut (configuration de l’agent)",
           "default_model_provider": "Par défaut (modèle / fournisseur)",
           "higher_effort_finds_more_costs_more_and_takes_lo": "Plus d’effort trouve davantage, coûte plus cher et prend plus de temps par pull request. Par défaut, c’est le modèle ou le fournisseur qui décide.",
-          "how_many_pull_requests_are_reviewed_in_parallel": "Combien de pull requests sont revues en parallèle sur le runtime de workers partagé. C’est la vraie limite du débit de revue — plusieurs fils de revue peuvent être ouverts en même temps, mais ils puisent tous dans ce budget.",
           "loading_settings": "Chargement des réglages…",
           "model": "Modèle",
+          "one_at_a_time": "Une à la fois",
+          "pull_requests_are_reviewed_one_at_a_time_and_a_s": "Les pull requests sont revues une par une, et une deuxième revue attend la fin de la première. Les relecteurs partagent un dossier de travail, et les lancer ensemble pourrait rattacher les constats d’une pull request à une autre.",
           "reasoning_effort": "Effort de raisonnement",
           "review_model": "Modèle de revue",
           "reviews_at_once": "Revues simultanées",
@@ -523,7 +524,7 @@
         "drag_to_resize": "Fais glisser pour redimensionner",
         "resize_sidebar": "Redimensionner la barre latérale",
         "select_a_review_to_see_its_progress_and_report": "Choisis une revue pour voir sa progression et son rapport.",
-        "start_a_new_one_several_can_run_at_once": "Lances-en une nouvelle — plusieurs peuvent tourner en même temps."
+        "start_a_new_one_it_waits_for_any_review_already": "Lances-en une nouvelle. Elle attend la fin de toute revue en cours."
       }
     },
     "issueRadar": {

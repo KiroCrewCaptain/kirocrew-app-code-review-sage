@@ -82,10 +82,6 @@ from ..sage_lib import (  # noqa: E402
 _RUNS: list[dict[str, Any]] = []
 _RUNS_MAX = 25
 _LOCK = LoopBoundLock()
-# Guards the claim/dedup step below. Runs themselves are NOT serialized: each run
-# owns a private ``data/runs/<run_id>/`` subtree (results + report), so several
-# reviews can be in flight at once. What still needs mutual exclusion is the
-# moment a run decides WHICH changes it owns.
 # Serializes whole runs. Workers hand results back through a directory shared
 # ACROSS runs, so overlapping runs would mean two writers to one path.
 # LoopBoundLock excludes within one loop only; all run starters are route
@@ -96,11 +92,8 @@ _RUN_LOCK = LoopBoundLock()
 # short critical sections; holding one lock across each removes the interleaving
 # rather than trying to place checks around the awaits.
 _NS_OPS_LOCK = LoopBoundLock()
-# reviewed-key -> run_id for every change a LIVE run has claimed. Two runs must
-# never review and post to the same PR concurrently: the old whole-run lock
-# prevented that by refusing to overlap at all; this claim registry gets the same
-# guarantee while letting unrelated runs proceed in parallel. It also closes a gap
-# the old lock never covered — a pasted-link run overlapping a repo run.
+# reviewed-key -> run_id for every change a LIVE run has claimed, so two runs
+# never claim the same PR, including a pasted-link run and a repo run.
 _INFLIGHT: dict[str, str] = {}
 # staging-key -> the reviewed key that owns it. `_INFLIGHT` alone cannot express
 # this: exempting a run's own claims (needed so re-claiming is idempotent) also

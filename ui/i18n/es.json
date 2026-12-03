@@ -467,7 +467,7 @@
         }
       },
       "manifest": {
-        "configuration_1": "Instala y autentica la CLI gh en el host del gateway, añade un repositorio y elige en Ajustes el modelo de revisión, el nivel de razonamiento y la concurrencia.",
+        "configuration_1": "Instala y autentica la CLI gh en el host del gateway, añade un repositorio y elige en Ajustes el modelo de revisión y el nivel de razonamiento.",
         "description": "Revisa a fondo las pull requests de GitHub y te dice qué cambios merecen de verdad tu atención. Cada pull request se revisa en su propia sesión de agente aislada que cubre todos los archivos modificados, ponderada por el alcance del impacto que tiene, y todo se resume en un informe de enfoque priorizado. Los hallazgos se leen en la app y solo se preparan como una revisión de GitHub en borrador cuando los publicas o activas la publicación automática, y el revisor sigue aprendiendo los estándares reales de tu repositorio a partir de correcciones ya integradas y comentarios de revisiones anteriores.",
         "display_name": "Code Review Sage",
         "highlight_1": "El informe de enfoque ordena los cambios por alcance del impacto, así los archivos riesgosos se leen primero",
@@ -508,9 +508,10 @@
           "default_agent_config": "Predeterminado (configuración del agente)",
           "default_model_provider": "Predeterminado (modelo / proveedor)",
           "higher_effort_finds_more_costs_more_and_takes_lo": "Más esfuerzo encuentra más, cuesta más y tarda más por pull request. Con el valor predeterminado decide el modelo o el proveedor.",
-          "how_many_pull_requests_are_reviewed_in_parallel": "Cuántos pull requests se revisan en paralelo en el runtime de workers compartido. Este es el límite real del rendimiento de las revisiones — pueden estar abiertos varios hilos de revisión a la vez, pero todos consumen de este presupuesto.",
           "loading_settings": "Cargando los ajustes…",
           "model": "Modelo",
+          "one_at_a_time": "Una a la vez",
+          "pull_requests_are_reviewed_one_at_a_time_and_a_s": "Los pull requests se revisan de uno en uno, y una segunda revisión espera a que termine la primera. Los revisores comparten una carpeta de trabajo, y ejecutarlos a la vez podría asignar los hallazgos de un pull request a otro.",
           "reasoning_effort": "Esfuerzo de razonamiento",
           "review_model": "Modelo de revisión",
           "reviews_at_once": "Revisiones a la vez",
@@ -523,7 +524,7 @@
         "drag_to_resize": "Arrastra para cambiar el tamaño",
         "resize_sidebar": "Cambiar el tamaño de la barra lateral",
         "select_a_review_to_see_its_progress_and_report": "Elige una revisión para ver su progreso y su informe.",
-        "start_a_new_one_several_can_run_at_once": "Inicia una nueva — pueden ejecutarse varias a la vez."
+        "start_a_new_one_it_waits_for_any_review_already": "Inicia una nueva. Espera a que termine cualquier revisión en curso."
       }
     },
     "issueRadar": {

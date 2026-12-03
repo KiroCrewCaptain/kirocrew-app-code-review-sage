@@ -70,11 +70,18 @@ describe('SettingsView', () => {
     expect(screen.queryByRole('combobox', { name: /Review model/i })).not.toBeInTheDocument()
   })
 
-  it('renders one control per setting, seeded from the server', async () => {
+  it('renders the model and effort controls, seeded from the server', async () => {
     mount()
     expect(await screen.findByRole('combobox', { name: /Review model/i })).toHaveValue('zzz-model-a')
     expect(screen.getByRole('combobox', { name: /Reasoning effort/i })).toBeInTheDocument()
-    expect(screen.getByRole('combobox', { name: /Reviews at once/i })).toHaveValue('2')
+  })
+
+  it('states that reviews run one at a time instead of offering a width', async () => {
+    mount()
+    expect(await screen.findByText('Reviews at once')).toBeInTheDocument()
+    expect(screen.getByText('One at a time')).toBeInTheDocument()
+    expect(screen.getByText(/a second review waits for the first/i)).toBeInTheDocument()
+    expect(screen.queryByRole('combobox', { name: /Reviews at once/i })).not.toBeInTheDocument()
   })
 
   it('writes the model through immediately', async () => {
@@ -90,20 +97,11 @@ describe('SettingsView', () => {
     await waitFor(() => expect(api.putSettings).toHaveBeenCalledWith({ model: null }))
   })
 
-  it('writes effort and concurrency through, concurrency as a number', async () => {
+  it('writes effort through immediately', async () => {
     mount()
     await pick(/Reasoning effort/i, 'zzz-high')
     await waitFor(() => expect(api.putSettings).toHaveBeenCalledWith({ effort: 'zzz-high' }))
-
-    await pick(/Reviews at once/i, '3')
-    await waitFor(() => expect(api.putSettings).toHaveBeenCalledWith({ max_concurrent: 3 }))
-  })
-
-  it('caps the concurrency options at the server-declared maximum', async () => {
-    mount()
-    const select = await screen.findByRole('combobox', { name: /Reviews at once/i })
-    const labels = within(select).getAllByRole('option').map(o => o.textContent)
-    expect(labels).toEqual(['1', '2', '3'])
+    expect(api.putSettings.mock.calls.every(([p]) => !('max_concurrent' in p))).toBe(true)
   })
 
   it('surfaces a failed write rather than pretending it saved', async () => {

@@ -158,7 +158,7 @@ repositories stay in the menu at the top of the page.
 9. The three icons at the top switch between **Reviews**, **Learning** (what
    the reviewer has learned for your repositories, with the button that merges
    new lessons in) and **Settings** (the **Model** and **Reasoning effort** the
-   reviewer uses, and how many **Reviews at once** run).
+   reviewer uses; **Reviews at once** shows that reviews run one at a time).
 
 ## Settings & data
 

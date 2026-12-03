@@ -233,9 +233,9 @@ def _resolve_concurrency(explicit: int | None = None) -> int:
     worker pool's concurrency cap.
 
     Pool workers are direct ACP sessions (NOT ``/api/spawn`` sub-agents), so the
-    gateway sub-agent cap does not apply — ``review_pool.effective_max_concurrent()``
-    is the single source of truth for how many reviews run at once. The pool also
-    hard-caps concurrency itself, so this only governs how many tasks the driver offers it."""
+    gateway sub-agent cap does not apply. The app's review route passes 1, so this
+    default applies only to the standalone CLI. The pool also hard-caps concurrency
+    itself, so this only governs how many tasks the driver offers it."""
     if explicit and explicit > 0:
         return max(1, int(explicit))
     return max(1, review_pool.effective_max_concurrent())
@@ -1380,9 +1380,8 @@ def run_review(
     cap (``review_pool.MAX_CONCURRENT``).
 
     ``run_id`` scopes this run's result records and report to
-    ``data/runs/<run_id>/`` instead of the shared dirs, which is what makes it safe
-    for several runs to be in flight at once. Omitting it keeps the legacy shared
-    layout (standalone CLI use).
+    ``data/runs/<run_id>/`` instead of the shared dirs. Omitting it keeps the legacy
+    shared layout (standalone CLI use).
 
     ``cancelled`` is an optional zero-arg predicate polled between changes. When it
     turns true, changes that have not started are skipped and reported as

@@ -194,8 +194,7 @@ DEFAULT_CONFIG: dict[str, object] = {
         "model": None,         # None = inherit the system/agent default model
         "effort": "",          # "" = inherit the model/provider default effort
         "active_namespaces": ["default"],  # which namespaces to load during review
-        "max_concurrent": 5,     # max reviews running at once on the shared runtime
-                                 # (clamped to [1, 30]); "review all" can raise it.
+        "max_concurrent": 5,     # max pool sessions at once (clamped to [1, 30])
         # Publish findings as a PENDING (draft) review on the PR itself.
         # OFF by default: a review is READ here, in the app, and writing to
         # someone else's pull request is a side effect the user has to ask for.
@@ -801,8 +800,8 @@ def data_dir(root: Path | None = None) -> Path:
 # result records and its report. Sharing one ``data/results`` dir and one
 # ``data/reports`` index across runs forces the backend to serialize whole runs
 # (an overlapping run clears the records the other is still writing) and leaves
-# only the newest report readable. Per-run isolation is what lets several
-# reviews run at once AND keeps each finished report retrievable by run id.
+# only the newest report readable. Per-run isolation keeps each finished report
+# retrievable by run id. Runs themselves still execute one at a time.
 #
 # What stays GLOBAL (deliberately, do not move under a run): ``config.json``,
 # ``reviewed.json`` (durable cross-run dedup index), and ``learnings/`` (the

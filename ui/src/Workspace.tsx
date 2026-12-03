@@ -192,7 +192,7 @@ export default function Workspace() {
               <EmptyState
                 icon={ScanSearch}
                 title={i18nT('apps.codeReviewSage.workspace.select_a_review_to_see_its_progress_and_report')}
-                hint={i18nT('apps.codeReviewSage.workspace.start_a_new_one_several_can_run_at_once')}
+                hint={i18nT('apps.codeReviewSage.workspace.start_a_new_one_it_waits_for_any_review_already')}
               >
                 {/* The list this points at is on screen on a desktop and HIDDEN
                     behind the bar while narrow, so on a phone the copy asked the
