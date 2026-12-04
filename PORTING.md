@@ -198,8 +198,10 @@ at or below the required level, and no read of the dashboard state.
    app's own reviewer agent (`ctx.turns`, levels 38 and 44). The engine is the
    gateway's to judge: an unattended task runs only on an engine whose
    permission requests are known, by its positive identity. On KAS, Kiro Crew's
-   default, a review runs. On Kiro CLI it is refused before a session opens,
-   because Kiro CLI reads files inside the session's folder without asking, so
+   default, a review runs, and so it does on a Kiro CLI pick when the installed
+   kiro-cli offers its v3 engine, which the gateway then runs on KAS. On Kiro
+   CLI's own engine (an older kiro-cli) it is refused before a session opens,
+   because that engine reads files inside the session's folder without asking, so
    an unattended read could not be held to the work dir; on any other engine
    (claude, opencode, goose, pi, deepseek, copilot, strands) it is refused
    too. The app words both refusals (`review_pool.KIRO_CLI_UNSUPPORTED_MESSAGE`,
