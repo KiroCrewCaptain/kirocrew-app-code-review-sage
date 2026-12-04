@@ -16,7 +16,6 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
 from code_review_sage.sage_lib import results
 from code_review_sage.sage_lib import review_driver as D
@@ -39,6 +38,11 @@ def _worker_response(task: str, record: dict) -> str:
     })
 
 
+def _confirmed(_link, _payload):
+    """The read-back found the draft that was sent (its id)."""
+    return "review-1"
+
+
 class _Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -54,13 +58,8 @@ class _Base(unittest.TestCase):
             os.environ["KIROCREW_HOME"] = self._old
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def _dispatch(self, tasks: list[str], run_id: str | None = None):
-        """Records every dispatched task; a review task writes its result record.
-
-        Task kinds are told apart by the same marker strings the real prompts
-        carry (see review_driver.build_*_task), so "was a poster dispatched?" is
-        answered the way the driver actually distinguishes them.
-        """
+    def _dispatch(self, tasks: list[str]):
+        """Records every dispatched task; a review task answers its result record."""
         def dispatch(task: str, timeout: int = 0):
             tasks.append(task)
             if "SINGLE thorough pass" in task:
@@ -83,22 +82,28 @@ class _Base(unittest.TestCase):
         return dispatch
 
     @staticmethod
-    def _posters(tasks: list[str]) -> list[str]:
-        return [t for t in tasks if "pre-redacted DRAFT review comments" in t]
+    def _poster(posted: list, *, ok: bool = True, error: str = ""):
+        """The draft poster (``_post_draft``'s seam): records each draft it is handed."""
+        def poster(link, payload):
+            posted.append((link, payload))
+            return {"ok": ok, "error": error}
+        return poster
 
 
 class TestNoAutoPost(_Base):
-    def test_default_dispatches_no_poster(self):
+    def test_default_posts_nothing(self):
         tasks: list[str] = []
-        out = D.run_review(["CR-1"], dispatch=self._dispatch(tasks),
+        posted: list = []
+        out = D.run_review(["CR-1"], dispatch=self._dispatch(tasks), poster=self._poster(posted),
                            generate_report=False, root=self.root)
         self.assertEqual(out["changes"], 1)
-        # The review task ran; no posting task was ever dispatched.
-        self.assertTrue(tasks)
-        self.assertFalse(self._posters(tasks), "a poster was dispatched")
+        # The review task ran; nothing was handed to the poster, and the review
+        # was the only task dispatched.
+        self.assertEqual(len(tasks), 1)
+        self.assertEqual(posted, [], "a draft was posted")
 
     def test_default_marks_posting_skipped(self):
-        out = D.run_review(["CR-1"], dispatch=self._dispatch([]),
+        out = D.run_review(["CR-1"], dispatch=self._dispatch([]), poster=self._poster([]),
                            generate_report=False, root=self.root)
         rec = out["per_change"][0]
         self.assertTrue(rec["posting_skipped"])
@@ -134,7 +139,7 @@ class TestNoAutoPost(_Base):
 
     def test_findings_still_land_in_the_report(self):
         # Not posting must not mean not reviewing: the report is the deliverable.
-        out = D.run_review(["CR-1"], dispatch=self._dispatch([], run_id="r1"),
+        out = D.run_review(["CR-1"], dispatch=self._dispatch([]),
                            archiver=lambda *_a, **_k: None,
                            generate_report=True, root=self.root, run_id="r1")
         self.assertEqual(out["result_records"], 1)
@@ -144,20 +149,23 @@ class TestNoAutoPost(_Base):
         self.assertTrue(payload["rows"])
 
     def test_opt_in_restores_posting(self):
-        tasks: list[str] = []
-        D.run_review(["CR-1"], dispatch=self._dispatch(tasks),
-                     generate_report=False, root=self.root, post=True)
-        self.assertTrue(self._posters(tasks), "posting was enabled but no poster ran")
+        posted: list = []
+        D.run_review(["CR-1"], dispatch=self._dispatch([]), poster=self._poster(posted),
+                     confirm=_confirmed, generate_report=False, root=self.root, post=True)
+        self.assertEqual(len(posted), 1, "posting was enabled but no draft was posted")
+        link, payload = posted[0]
+        self.assertEqual(link, "CR-1")
+        self.assertNotIn("event", payload)      # a PENDING draft, never submitted
 
     def test_config_flag_enables_posting(self):
         cfg_path = store.data_dir(self.root) / "config.json"
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         cfg["review"]["auto_post"] = True
         cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
-        tasks: list[str] = []
-        D.run_review(["CR-1"], dispatch=self._dispatch(tasks),
-                     generate_report=False, root=self.root)
-        self.assertTrue(self._posters(tasks))
+        posted: list = []
+        D.run_review(["CR-1"], dispatch=self._dispatch([]), poster=self._poster(posted),
+                     confirm=_confirmed, generate_report=False, root=self.root)
+        self.assertTrue(posted)
 
     def test_non_boolean_config_does_not_enable_posting(self):
         # A stray string must never be enough to start writing to pull requests.
@@ -165,18 +173,14 @@ class TestNoAutoPost(_Base):
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         cfg["review"]["auto_post"] = "true"
         cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
-        tasks: list[str] = []
-        D.run_review(["CR-1"], dispatch=self._dispatch(tasks),
+        posted: list = []
+        D.run_review(["CR-1"], dispatch=self._dispatch([]), poster=self._poster(posted),
                      generate_report=False, root=self.root)
-        self.assertFalse(self._posters(tasks))
+        self.assertFalse(posted)
 
     def test_default_config_has_posting_off(self):
         cfg = store.load_config(self.root)
         self.assertIs(cfg["review"]["auto_post"], False)
-
-
-if __name__ == "__main__":  # pragma: no cover
-    unittest.main()
 
 
 class TestSilentRunIsStillRecordedReviewed(unittest.TestCase):
@@ -225,42 +229,44 @@ class TestRecordsKeptWhenPostingFails(_Base):
     with nothing to send while the PR shows only part of the review.
     """
 
-    def _dispatch_failing_poster(self, tasks: list[str]):
-        """Reviews succeed and record a result; the POSTER dispatch fails."""
-        inner = self._dispatch(tasks)
-
-        def dispatch(task: str, timeout: int = 0):
-            if "pre-redacted DRAFT review comments" in task:
-                tasks.append(task)
-                return {"ok": False, "output": "", "error": "poster dispatch failed"}
-            return inner(task, timeout)
-        return dispatch
-
     def test_a_failed_post_keeps_the_result_records(self):
-        tasks: list[str] = []
-        out = D.run_review(["CR-1"], dispatch=self._dispatch_failing_poster(tasks),
-                           generate_report=True, archiver=lambda html, root: "slug-1",
-                           root=self.root, post=True)
-        # A poster WAS dispatched (posting was intended) and it failed.
-        self.assertTrue(self._posters(tasks), "no poster was dispatched")
+        posted: list = []
+        out = D.run_review(["CR-1"], dispatch=self._dispatch([]),
+                           poster=self._poster(posted, ok=False, error="the gateway refused"),
+                           confirm=_confirmed, generate_report=True,
+                           archiver=lambda html, root: "slug-1", root=self.root, post=True)
+        # A draft WAS handed to the poster (posting was intended) and it failed.
+        self.assertTrue(posted, "no draft was posted")
         self.assertFalse(out["per_change"][0]["post_ok"])
+        self.assertEqual(out["per_change"][0]["post_error"], "the gateway refused")
         # The records the retry needs are still on disk, and the summary says why.
         self.assertNotIn("results_cleaned", out)
         self.assertTrue(out.get("results_kept_undelivered"))
-        self.assertTrue(results.list_results(self.root, out.get("run_id")),
+        self.assertTrue(results.list_results(self.root),
                         "result records were deleted after a failed post")
+
+    def test_an_unconfirmed_post_keeps_the_result_records(self):
+        # A clean poster answer is not delivery evidence: without the read-back
+        # the records stay for the retry.
+        out = D.run_review(["CR-1"], dispatch=self._dispatch([]), poster=self._poster([]),
+                           confirm=lambda _link, _payload: "", generate_report=True,
+                           archiver=lambda html, root: "slug-1", root=self.root, post=True)
+        self.assertFalse(out["per_change"][0]["post_ok"])
+        self.assertTrue(out.get("results_kept_undelivered"))
+        self.assertTrue(results.list_results(self.root))
 
     def test_the_cleanup_still_runs_once_delivery_is_complete(self):
         # The guard must not become a leak: on real delivery the records ARE
         # redundant (their content is in the archived report and on the PR).
-        # The fake poster in this harness never writes delivery evidence, so the
-        # predicate is pinned here to prove the WIRING — that a delivered run
-        # still reaches clear_results — rather than re-testing the predicate.
-        tasks: list[str] = []
-        with mock.patch.object(D, "_all_delivered", return_value=True):
-            out = D.run_review(["CR-1"], dispatch=self._dispatch(tasks),
-                               generate_report=True,
-                               archiver=lambda html, root: "slug-1",
-                               root=self.root, post=True)
-        self.assertIn("results_cleaned", out)
+        out = D.run_review(["CR-1"], dispatch=self._dispatch([]), poster=self._poster([]),
+                           confirm=_confirmed, generate_report=True,
+                           archiver=lambda html, root: "slug-1",
+                           root=self.root, post=True)
+        self.assertTrue(out["per_change"][0]["post_ok"])
+        self.assertEqual(out.get("results_cleaned"), 1)
         self.assertFalse(out.get("results_kept_undelivered"))
+        self.assertEqual(results.list_results(self.root), [])
+
+
+if __name__ == "__main__":  # pragma: no cover
+    unittest.main()

@@ -409,6 +409,8 @@
       },
       "lib": {
         "format": {
+          "cause_engine_kiro_cli": "Reviewer never started: Code Review Sage cannot review on Kiro CLI. Kiro CLI reads files without asking, so a review there cannot be held to its own folder. Reviews run on KAS, Kiro Crew's default engine: set the agent backend (agent.acp_backend) to kas, or remove the setting, then start the review again.",
+          "cause_engine_unsupported": "Reviewer never started: Code Review Sage cannot review on this engine yet. Reviews run on KAS, Kiro Crew's default engine: set the agent backend (agent.acp_backend) to kas, or remove the setting, then start the review again.",
           "cause_no_agent_cli": "Reviewer never started — no kiro-cli executable was found on this host. Install it, or add it to PATH.",
           "cause_no_record": "Reviewer finished but recorded no findings.",
           "cause_record_incomplete": "Reviewer wrote a findings record but stopped before completing the review.",

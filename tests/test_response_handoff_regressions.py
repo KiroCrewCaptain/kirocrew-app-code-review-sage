@@ -83,29 +83,35 @@ def test_candidate_budget_counts_complete_objects():
     assert "record" not in beyond_budget
 
 
-def test_poster_restore_failure_does_not_abort_batch(tmp_path):
+def test_a_record_path_replaced_during_the_post_fails_that_post_not_the_batch(tmp_path):
+    # The confirmed delivery is written back over the run-scoped record. A path
+    # that is no longer a file by then (replaced with a directory here) fails that
+    # change's delivery record, never the batch, and the report still renders both
+    # accepted records.
     first = "https://github.com/o/r/pull/1"
     second = "https://github.com/o/r/pull/2"
     first_id = D._cid(first)
     second_id = D._cid(second)
     root = tmp_path / "app"
-    run_id = "restore-failure"
-    calls = []
+    run_id = "replaced-path"
+    posted = []
 
     def dispatch(task, timeout):
-        if "SINGLE thorough pass" in task:
-            change_id = first_id if first in task else second_id
-            return {"ok": True, "output": _response(task, change_id), "error": ""}
-        calls.append(task)
-        if first in task:
+        change_id = first_id if first in task else second_id
+        return {"ok": True, "output": _response(task, change_id), "error": ""}
+
+    def poster(link, payload):
+        posted.append(link)
+        if link == first:
             path = results.result_path(first_id, root, run_id)
             path.unlink()
             path.mkdir()
-        return {"ok": True, "output": "done", "error": ""}
+        return {"ok": True, "error": ""}
 
     out = D.run_review(
         [first, second],
         dispatch=dispatch,
+        poster=poster,
         root=root,
         run_id=run_id,
         post=True,
@@ -114,10 +120,10 @@ def test_poster_restore_failure_does_not_abort_batch(tmp_path):
         archiver=lambda *_: None,
         generate_report=True,
     )
-    assert len(calls) == 2
+    assert posted == [first, second]
     failed, succeeded = out["per_change"]
     assert failed["post_ok"] is False
-    assert "could not restore accepted review record" in failed["post_error"]
+    assert "could not record confirmed delivery" in failed["post_error"]
     assert succeeded["post_ok"] is True
     report = store.run_dir(run_id, root) / "report" / "report.json"
     assert len(json.loads(report.read_text(encoding="utf-8"))["rows"]) == 2
@@ -142,14 +148,13 @@ def test_confirmed_delivery_write_failure_does_not_abort_batch(tmp_path, monkeyp
     monkeypatch.setattr(results, "write_result", write_result)
 
     def dispatch(task, timeout):
-        if "SINGLE thorough pass" in task:
-            change_id = first_id if first in task else second_id
-            return {"ok": True, "output": _response(task, change_id), "error": ""}
-        return {"ok": True, "output": "done", "error": ""}
+        change_id = first_id if first in task else second_id
+        return {"ok": True, "output": _response(task, change_id), "error": ""}
 
     out = D.run_review(
         [first, second],
         dispatch=dispatch,
+        poster=lambda link, payload: {"ok": True, "error": ""},
         root=root,
         run_id=run_id,
         post=True,
@@ -167,7 +172,7 @@ def test_confirmed_delivery_write_failure_does_not_abort_batch(tmp_path, monkeyp
 
 
 def test_refusal_write_failure_returns_refusal_not_exception(tmp_path, monkeypatch):
-    # A record with no `revision` is refused before any poster runs. The refusal
+    # A record with no `revision` is refused before the poster runs. The refusal
     # write can itself fail (the refusal fields push a near-cap record over it),
     # and that must still come back as this change's refusal.
     link = "https://github.com/o/r/pull/1"
@@ -182,13 +187,13 @@ def test_refusal_write_failure_returns_refusal_not_exception(tmp_path, monkeypat
 
     monkeypatch.setattr(results, "write_result", write_result)
 
-    def dispatch(task, timeout):
-        raise AssertionError("no poster may run for a refused record")
+    def poster(link, payload):
+        raise AssertionError("no draft may be posted for a refused record")
 
     out = D.post_recorded(
         change_id,
         link,
-        dispatch=dispatch,
+        poster=poster,
         root=root,
         run_id="refusal-write",
         accepted_record=record,

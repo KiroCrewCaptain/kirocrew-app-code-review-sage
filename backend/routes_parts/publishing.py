@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from ..routes import (
-        _APP_STATE,
         _INFLIGHT,
         _LOCK,
         _RUN_LOCK,
@@ -32,12 +31,12 @@ if TYPE_CHECKING:
         _save_runs,
         _stage_key,
         _write_runs,
+        gateway_api,
         logger,
         pipeline,
         require_owner_dashboard_request,
         results,
         review_driver,
-        review_pool,
         store,
         web,
     )
@@ -52,47 +51,39 @@ async def _post_comments_bg(
 ) -> None:
     """Publish a finished run's recorded findings to its pull request(s).
 
-    Runs on the same worker pool as a review: the poster is a separate, minimal
-    turn that publishes the Python-redacted envelope VERBATIM (``gh api``), which
-    is what keeps LLM free-text out of the pull request. Nothing here composes
-    comment text.
+    The poster is this app's own code (``review_driver.post_recorded``): it posts
+    the Python-redacted envelope VERBATIM through the gateway-run ``gh``
+    (``ctx.github_cli``), which is what keeps LLM free-text out of the pull request.
+    Nothing here composes comment text.
     """
     try:
-        loop = asyncio.get_running_loop()
-        pool = review_pool.get_pool()
-        dispatch = review_pool.make_sync_dispatch(loop, pool)
-        await pool.begin_batch()
-        try:
-            results_out = []
-            for i, link in enumerate(run.get("changes") or []):
-                cid = (run.get("change_ids") or [None] * (i + 1))[i] or results.safe_change_id(link)
-                # A selection names comments on ONE change, so the others are left
-                # alone rather than having an unrelated key list applied to them.
-                # With `groups`, each change carries its own key list and the
-                # changes it does not name are skipped the same way.
-                if groups is not None:
-                    if cid not in groups:
-                        continue
-                    sel = groups[cid]
-                elif change_id and cid != change_id:
+        results_out = []
+        for i, link in enumerate(run.get("changes") or []):
+            cid = (run.get("change_ids") or [None] * (i + 1))[i] or results.safe_change_id(link)
+            # A selection names comments on ONE change, so the others are left
+            # alone rather than having an unrelated key list applied to them.
+            # With `groups`, each change carries its own key list and the
+            # changes it does not name are skipped the same way.
+            if groups is not None:
+                if cid not in groups:
                     continue
-                else:
-                    sel = keys
-                sel = await asyncio.to_thread(_without_dismissed, run_id, run, cid, sel)
-                if sel is not None and not sel:
-                    continue
-                out = await asyncio.to_thread(
-                    review_driver.post_recorded,
-                    cid,
-                    link,
-                    dispatch=dispatch,
-                    run_id=run_id,
-                    keys=sel,
-                )
-                out["change_id"] = cid
-                results_out.append(out)
-        finally:
-            await pool.end_batch()
+                sel = groups[cid]
+            elif change_id and cid != change_id:
+                continue
+            else:
+                sel = keys
+            sel = await asyncio.to_thread(_without_dismissed, run_id, run, cid, sel)
+            if sel is not None and not sel:
+                continue
+            out = await asyncio.to_thread(
+                review_driver.post_recorded,
+                cid,
+                link,
+                run_id=run_id,
+                keys=sel,
+            )
+            out["change_id"] = cid
+            results_out.append(out)
 
         posted = sum(len(r.get("posted_keys") or []) for r in results_out)
         failed = [r for r in results_out if not r.get("post_ok")]
@@ -149,12 +140,8 @@ async def _post_comments_bg(
 
 
 async def _notify_posted(run: dict, posted: int, failed: bool) -> None:
-    """Tell the user their comments landed. Posting is minutes of pool work, so
-    they will be elsewhere by the time it finishes. Best-effort, as with
-    ``_notify_finished``."""
-    state = _APP_STATE.get("state")
-    if state is None or not hasattr(state, "notify"):
-        return
+    """Tell the user their comments landed. Posting can take a while, so they may be
+    elsewhere by the time it finishes. Best-effort, as with ``_notify_finished``."""
     if failed:
         title = "Posting review comments failed"
         body = f"{_run_headline(run)} — {run.get('post_error') or 'the post did not complete'}"
@@ -165,7 +152,7 @@ async def _notify_posted(run: dict, posted: int, failed: bool) -> None:
             f"{'' if posted == 1 else 's'} on the pull request"
         )
     try:
-        await asyncio.to_thread(state.notify, "agent", title, body)
+        await gateway_api.push_notification(title, body)
     except Exception:
         logger.debug("post notification failed", exc_info=True)
 
@@ -267,12 +254,11 @@ async def _handle_run_post(request: web.Request) -> web.Response:
                 },
                 status=409,
             )
-        # Posting round-trips the record through the SHARED staging dir
-        # (publish_to_shared -> poster turn -> adopt_from_shared). The run is
-        # terminal, so its review-time claims are long released — a forced
-        # re-review of the same change could be staging there right now, and the
-        # two would trade records. Hold the same claim posting needs, refusing
-        # rather than interleaving; released in `_post_comments_bg`'s finally.
+        # Posting replaces this app's one pending draft on the pull request. The run
+        # is terminal, so its review-time claims are long released, and a forced
+        # re-review of the same change could be posting its own draft right now: each
+        # would delete the other's. Hold the same claim posting needs, refusing rather
+        # than interleaving; released in `_post_comments_bg`'s finally.
         posting_cids = (
             [cid for cid in (run.get("change_ids") or []) if cid in groups]
             if groups

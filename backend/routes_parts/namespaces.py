@@ -11,7 +11,6 @@ see this package's ``__init__``.
 from __future__ import annotations
 
 import asyncio
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -21,15 +20,15 @@ if TYPE_CHECKING:
         _MERGE_MAX_BYTES,
         _NS_OPS_LOCK,
         _TASKS,
+        _lib_host,
         _load_review_section,
         _write_review_section,
-        hooks,
         learning,
         logger,
         require_owner_dashboard_request,
         sel,
         review_driver,
-        review_pool,
+        store,
         web,
     )
 
@@ -204,102 +203,98 @@ async def _handle_learnings(request: web.Request) -> web.Response:
         )
 
 
+def _without_fence(text: str) -> str:
+    """*text* with one surrounding Markdown code fence removed, when it has one."""
+    lines = text.strip().splitlines()
+    if len(lines) >= 2 and lines[0].startswith("```") and lines[-1].strip() == "```":
+        return "\n".join(lines[1:-1])
+    return text
+
+
 async def _consolidate_bg(ns: str) -> None:
     """Run the one-shot AI merge, then apply it deterministically.
 
-    The worker writes a candidate merge to a scratch file; this reads that file
-    and hands it to ``learning.consolidate_apply``, which refuses empty content.
-    The model never writes ``learned-patterns.md`` itself, so a truncated or
-    chatty turn cannot destroy the ruleset — it just fails to produce a merge.
+    Both files go to the model in the prompt and the merged ruleset comes back as
+    its reply (``ctx.turns.run_oneshot``: a tool-less turn the gateway gates and
+    admits, its reply passed through the gateway's credential pass). This app hands
+    the reply to ``learning.consolidate_apply``, which refuses empty content. The
+    model never writes ``learned-patterns.md`` itself, so a truncated or chatty turn
+    cannot destroy the ruleset — it just fails to produce a merge.
     """
-    out_path = ""
     try:
         ns_dir = await asyncio.to_thread(learning._namespace_dir, ns, None)
         live = await asyncio.to_thread(learning.common_file, None, ns)
         cand = await asyncio.to_thread(learning.candidate_file, None, ns)
-        out_path = str(Path(ns_dir) / "learned-patterns.merge.md")
         # The candidates this merge is allowed to consume, captured BEFORE the
-        # worker runs. A review that stages a learning while the merge is in
-        # flight must not have it cleared by that merge — the worker never saw it,
-        # so it is not represented in the merged ruleset and a blanket clear would
-        # destroy the only copy.
-        # Each entry's equivalence key and `seen` count, not a set of ids: the
-        # COUNT is what tells clear_candidate how many sightings this merge is
-        # entitled to drop, so one staged again mid-merge is kept.
+        # merge runs. A review that stages a learning while the merge is in flight
+        # must not have it cleared by that merge — the model never saw it, so it is
+        # not represented in the merged ruleset and a blanket clear would destroy
+        # the only copy. Each entry's equivalence key and `seen` count, not a set of
+        # ids: the COUNT is what tells clear_candidate how many sightings this merge
+        # is entitled to drop, so one staged again mid-merge is kept.
         cand_ids = await asyncio.to_thread(learning.candidate_snapshot, None, ns)
-        # Clear any residue BEFORE dispatching. The worker writes this path and
-        # the backend applies it afterwards; a crash between those two steps
-        # leaves a stale merge on disk, and the next consolidation whose
-        # worker produces nothing would apply that stale output over the live
-        # ruleset and clear the candidate that was never merged.
-        try:
-            await asyncio.to_thread(Path(out_path).unlink, missing_ok=True)
-        except OSError:
-            pass
-
-        loop = asyncio.get_running_loop()
-        pool = review_pool.get_pool()
-        dispatch = review_pool.make_sync_dispatch(loop, pool)
-        await pool.begin_batch()
-        try:
-            spawn = await asyncio.to_thread(
-                dispatch,
-                review_driver.build_consolidation_task(ns, str(live), str(cand), out_path),
-            )
-        finally:
-            await pool.end_batch()
-
-        # The merge file is written by the WORKER, which has shell and file
-        # tools, so both its path and its content are LLM-influenced. Reading it
-        # with a plain open() would follow a symlink planted at that path and
-        # copy whatever it points at into learned-patterns.md — a file that is
-        # rendered in the UI and injected into every later review prompt. Route
-        # the read through the hooks chokepoint, which opens with O_NOFOLLOW,
-        # validates the opened inode against the app's own data root, rejects
-        # sensitive paths and hardlinks, and caps the size.
-        merged = ""
-        try:
-            raw = await asyncio.to_thread(
-                hooks.safe_read_file_bytes_nolink,
-                out_path,
-                str(ns_dir),
-                max_bytes=_MERGE_MAX_BYTES,
-            )
-        except Exception:
-            logger.debug("merge read rejected", exc_info=True)
-            raw = None
-        if raw is not None:
-            merged = raw.decode("utf-8", errors="replace")
-
-        if not merged.strip():
-            why = str(spawn.get("error") or "").strip()
+        # Both read without following a link, and capped like the merge itself.
+        live_md = await asyncio.to_thread(
+            lambda: store.read_text_nolink(live, ns_dir, max_bytes=_MERGE_MAX_BYTES)
+        )
+        cand_md = await asyncio.to_thread(
+            lambda: store.read_text_nolink(cand, ns_dir, max_bytes=_MERGE_MAX_BYTES)
+        )
+        # A file that is there but reads as nothing (a planted link, over the cap, not
+        # UTF-8) would reach the model as empty: the merge would then replace the
+        # ruleset, or clear candidates it never saw. Merge only what was read whole.
+        unread = [
+            name
+            for path, text, name in ((live, live_md, "ruleset"), (cand, cand_md, "candidates"))
+            if text is None
+            and await asyncio.to_thread(lambda p=path: p.exists() or store._is_link(p))
+        ]
+        if unread:
             _CONSOLIDATE_STATE[ns] = {
                 "running": False,
-                "error": why or "the merge produced no file; the ruleset is unchanged",
+                "error": f"the {' and the '.join(unread)} could not be read whole; "
+                "the ruleset and the staged candidates are unchanged",
             }
             return
 
-        # A file on disk is not evidence the merge SUCCEEDED. The worker can fail
-        # partway — timeout, cancellation, a tool error — after writing some of the
-        # ruleset, and whatever it managed to emit parses fine. Applying that
-        # replaces the full ruleset with a truncated one and clears the staged
-        # candidates, so the omitted rules are gone from both copies. `spawn["ok"]`
-        # was only consulted on the empty path above; a partial file skipped it.
-        if not spawn.get("ok"):
-            why = str(spawn.get("error") or "").strip()
+        turns = _lib_host.seam("turns")
+        oneshot = getattr(turns, "run_oneshot", None)
+        if not callable(oneshot):
             _CONSOLIDATE_STATE[ns] = {
                 "running": False,
-                "error": (why or "the merge did not finish")
+                "error": "this Kiro Crew gives the app no one-shot agent turn; "
+                "the ruleset is unchanged",
+            }
+            return
+        try:
+            reply = await oneshot(
+                review_driver.build_consolidation_task(ns, live_md or "", cand_md or ""),
+                label="consolidate",
+            )
+        except Exception as exc:  # noqa: BLE001 - any failed turn leaves the ruleset
+            _CONSOLIDATE_STATE[ns] = {
+                "running": False,
+                "error": store.redact_text(str(exc) or type(exc).__name__)
                 + "; the ruleset and the staged candidates are unchanged",
             }
             return
+        merged = _without_fence(reply if isinstance(reply, str) else "")
+        if len(merged.encode("utf-8")) > _MERGE_MAX_BYTES:
+            merged = ""
 
-        # Non-empty is not the same as usable. The merge worker is an LLM, so it
-        # can answer in prose ("nothing to merge here") instead of the pattern
-        # format. That text is non-empty, so the emptiness check above passes it
-        # through, and consolidate_apply would then replace the ENTIRE ruleset
-        # with commentary and clear the staged candidates that were the only copy
-        # of the pending learnings. Require at least one parseable pattern.
+        if not merged.strip():
+            _CONSOLIDATE_STATE[ns] = {
+                "running": False,
+                "error": "the merge produced no ruleset; the ruleset is unchanged",
+            }
+            return
+
+        # Non-empty is not the same as usable. The merge is an LLM, so it can answer
+        # in prose ("nothing to merge here") instead of the pattern format. That
+        # text is non-empty, so the emptiness check above passes it through, and
+        # consolidate_apply would then replace the ENTIRE ruleset with commentary
+        # and clear the staged candidates that were the only copy of the pending
+        # learnings. Require at least one parseable pattern.
         if not await asyncio.to_thread(learning.parse_patterns, merged):
             _CONSOLIDATE_STATE[ns] = {
                 "running": False,
@@ -312,11 +307,9 @@ async def _consolidate_bg(ns: str) -> None:
 
         # No existence re-check here on purpose. Every learning writer mkdirs its
         # parents, so a late apply WOULD resurrect a deleted namespace -- but the
-        # `_CONSOLIDATING` claim already brackets this worker's entire lifetime: the
+        # `_CONSOLIDATING` claim already brackets this task's entire lifetime: the
         # handler adds it before its first await and only this function's `finally`
         # releases it, and the delete handler refuses with 409 for that whole span.
-        # A second check here would be unreachable, and an unreachable guard implies
-        # protection that never actually runs.
         applied = await asyncio.to_thread(learning.consolidate_apply, merged, None, ns, cand_ids)
         _CONSOLIDATE_STATE[ns] = {
             "running": False,
@@ -329,22 +322,14 @@ async def _consolidate_bg(ns: str) -> None:
         _CONSOLIDATE_STATE[ns] = {"running": False, "error": str(exc)}
     finally:
         _CONSOLIDATING.discard(ns)
-        if out_path:
-            # The scratch merge is an intermediate; leaving it behind would make
-            # the next run's "did the worker write a file?" check read a stale one
-            # as success.
-            try:
-                await asyncio.to_thread(Path(out_path).unlink, True)
-            except OSError:
-                pass
 
 
 async def _handle_consolidate(request: web.Request) -> web.Response:
     """POST .../learnings/consolidate — merge staged candidates into the ruleset.
 
     The merge is a judgment call (is this candidate already covered? do two rules
-    collapse?), so it runs as one worker turn on the same pool reviews use. The
-    APPLY is deterministic and refuses empty content, which is what keeps a bad
+    collapse?), so it runs as one tool-less agent turn (``ctx.turns.run_oneshot``).
+    The APPLY is deterministic and refuses empty content, which is what keeps a bad
     merge from wiping the reviewer's memory.
     """
     owner_denied = await require_owner_dashboard_request(request, "code_review_sage.consolidate")

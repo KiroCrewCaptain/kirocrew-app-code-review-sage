@@ -170,6 +170,20 @@ class TestNamespaceManagement(unittest.TestCase):
             ch = chr(code)
             self.assertEqual(bool(L._NS_NAME_RE.match("a" + ch + "a")), ch in SLUG_CHARS, repr(ch))
 
+    def test_the_local_slug_rule_is_the_gateways(self):
+        # The app restates the gateway's slug alphabet and its refused-character
+        # report instead of importing a private host module, so the two are pinned
+        # equal here: a gateway that tightens either makes this fail, not drift.
+        from kiro_crew.slugs import refused_slug_char
+
+        self.assertEqual(L._SLUG_CHARS, SLUG_CHARS)
+        typed = [
+            "\u8bba\u6587", "\u041e\u0442\u0447\u0435\u0442", "Mu\u0308nchen", "\u0130stanbul",
+            "team/a", "a\u202eb", "a\u200bb", "Team A", "proj-a", "x", "", "a b\tc", "\U0001f600",
+        ]
+        for name in typed:
+            self.assertEqual(L.refused_slug_char(name), refused_slug_char(name), repr(name))
+
 
 class TestNamespacedStaging(unittest.TestCase):
     def setUp(self):
@@ -247,15 +261,20 @@ class TestConfigDrivenSettings(unittest.TestCase):
     def test_config_model_override_wins(self):
         # an explicit config model beats whatever the agent json pins.
         with patch.object(review_pool, "_get_review_settings",
-                          return_value={"model": "claude-sonnet-4.6", "effort": "max"}):
+                          return_value={"model": "example-model-1", "effort": "max"}):
             info = review_pool.reviewer_info()
-            self.assertEqual(info["model"], "claude-sonnet-4.6")
+            self.assertEqual(info["model"], "example-model-1")
             self.assertEqual(info["model_source"], "config")
 
     def test_no_config_model_uses_agent_default_source(self):
+        # No model is named: the review session runs the reviewer agent's model, or
+        # the host's default.
         with patch.object(review_pool, "_get_review_settings",
                           return_value={"model": None, "effort": "max"}):
-            self.assertEqual(review_pool.reviewer_info()["model_source"], "agent-default")
+            info = review_pool.reviewer_info()
+            self.assertEqual(info["model_source"], "agent-default")
+            self.assertEqual(info["model"], "")
+            self.assertEqual(info["agent"], review_pool.REVIEW_AGENT)
 
     def test_invalid_effort_falls_back(self):
         # _get_review_settings sanitizes; simulate a bad stored value via a tmp config.

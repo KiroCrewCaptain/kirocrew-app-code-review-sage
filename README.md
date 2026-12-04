@@ -107,9 +107,11 @@ start a new one (see [Development](#development)).
 4. The app installs switched off. Choose **Enable** on its page.
 
 What you need: Kiro Crew on a Mac, Linux or Windows computer that can already
-chat, and the GitHub command-line tool `gh` installed and signed in on that
-computer for the GitHub account that can read your repositories (the page
-tells you how if it is missing).
+chat, running on KAS, Kiro Crew's default engine (reviews do not run on Kiro CLI
+or on another engine yet; the page says so if you start one there), and the
+GitHub command-line tool `gh` installed and signed in on that computer for the
+GitHub account that can read your repositories (the page tells you how if it is
+missing).
 
 ## First run
 
@@ -172,9 +174,13 @@ repositories stay in the menu at the top of the page.
   Nothing is written to GitHub unless you send a finding or turn on automatic
   posting in the app's settings file; a sent finding is a draft review only you
   can see until you publish it.
-- **What the reviewer can do:** it runs with Kiro Crew's own tool checks, and
-  Code Review Sage approves the tools it is allowed so that it can work without
-  asking you. Every tool it uses is recorded in Kiro Crew's security log.
+- **What the reviewer can do:** before each review, Code Review Sage puts the pull
+  request, what it has learned and its review rules in a folder of the review's
+  own, and the reviewer only reads and searches that folder. Kiro Crew approves
+  each of those reads without asking you only while it stays inside that folder
+  and your security settings allow it, and refuses anything else (a command, a
+  file elsewhere, the internet) without asking. Every call is recorded in Kiro
+  Crew's security log. Kiro Crew shows this when you install the app.
 - **Turn it off:** **Apps → Library**, open the **⋯** menu on Code Review Sage,
   choose **Disable**. A review that is running stops; your reviews are kept.
 - **Remove it** (once it is installed from the App Store): the same menu,
@@ -192,9 +198,15 @@ Install `gh` on the computer Kiro Crew runs on and sign in with
 Open it: the reason is shown above the report, with a **Retry review** button.
 If every review fails, check that an ordinary chat works.
 
+**A review says Code Review Sage cannot review on this engine, or on Kiro CLI.**
+Reviews run on KAS, Kiro Crew's default engine. Set the agent backend
+(`agent.acp_backend`) to `kas` in Kiro Crew's settings, or remove the setting,
+and start the review again.
+
 **My repository is on GitHub Enterprise.**
 Add the host to `github_hosts` in the app's `config.json` (see
-[Development](#development)) and sign `gh` in for that host. You can then pin
+[Development](#development)) and to Kiro Crew's own GitHub Enterprise hosts
+(`dashboard.github_hosts`), and sign `gh` in for that host. You can then pin
 the repository by URL and use it from the repository switcher like a `github.com`
 repository.
 
@@ -235,17 +247,24 @@ every place this copy differs from the built-in and why.
 
 ### What it needs from Kiro Crew
 
-Kiro Crew 0.13.0 or later (`minKiroCrewVersion`): App Kit level 1 structural
-route records (a 0.12.x gateway skips them, so the app's API would answer 404
-there) and `ctx.require_owner` (every write is the dashboard owner's alone),
-plus `ctx.audit` (the security event log) and `ctx.http_app` (the dashboard
-state behind notifications and follow-up chats). A review also uses gateway
-services no App Kit seam offers yet: the ACP runtime the reviewer runs on, its
-permission floor and tool audit, fair admission, the `gh` runner and the file
-guards. `sage_lib/_host.py` looks each up by name; a missing one refuses or
-degrades the operation, never runs it some other way, and `register_routes`
-reports what is missing through the app's health
+Kiro Crew 0.13.0 or later installs it (`minKiroCrewVersion`), and a review needs
+App Kit level 44: every host surface it uses is public. The context its hooks are
+handed gives it the owner gate (`ctx.require_owner`), the security event log
+(`ctx.audit`), the reviewer's unattended pooled turns and the learning merge's
+one-shot turn (`ctx.turns`, `permissions.agentTurns` and `permissions.unattended`),
+the gateway-run `gh` (`ctx.github_cli`, `permissions.githubCli`), the follow-up
+chat (`ctx.chat_launch`, `permissions.chatLaunch`), the dashboard's model list
+(`ctx.model_list`), and its own token for the report archive
+(`=/api/artifacts`, and its own namespace to prune old reports) and the
+notification push. The file guards and the redaction are the backend SDK's
+(`kiro_crew.apps.backend_sdk`), the one host module `sage_lib/_host.py` names. A
+missing one refuses or degrades the operation, never runs it some other way, and
+`register_routes` reports what is missing through the app's health
 (`tests/test_host_seams.py`, `tests/test_no_host_imports.py`).
+
+A review runs on KAS: an unattended task runs only on an engine whose permission
+requests are known, and Kiro CLI reads files without asking, so a review there
+could not be held to its folder.
 
 ### Install from a clone
 
@@ -266,7 +285,9 @@ is refused with `app_execution_denied` until the app is trusted.
 
 GitHub Enterprise hosts go in `github_hosts` in
 `~/.kiro/crew/apps/code-review-sage/data/config.json` (the list replaces the
-default, so keep `github.com`), with `gh auth login --hostname <host>`.
+default, so keep `github.com`) and in Kiro Crew's `dashboard.github_hosts` (the
+gateway runs `gh` only against a host it lists), with
+`gh auth login --hostname <host>`.
 `review.auto_post: true` in the same file posts every review's findings as a
 draft review automatically.
 

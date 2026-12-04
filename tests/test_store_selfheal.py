@@ -3,6 +3,7 @@
 Locks in the fix for the "Initializing…" stuck state: when the generic app
 config handler has already seeded an empty ``{}`` config.json, ensure_layout
 must upgrade it to include ``resolved_paths`` so the UI can bootstrap."""
+import asyncio
 import collections
 import contextlib
 import errno
@@ -12,13 +13,13 @@ import shutil
 import stat
 import tempfile
 import threading
-import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from code_review_sage.sage_lib import store
 
+from kiro_crew.testing.links import make_dir_link
 from tests.fixtures import SYMLINKS_OK
 
 
@@ -385,6 +386,7 @@ class TestLayoutSeedingIsSerialized(unittest.TestCase):
         real_lock = store.layout_lock
         real_write = store.atomic_write_text
         reached = []
+        second_reached = threading.Event()
         entered = threading.Event()
         release = threading.Event()
         published: collections.Counter = collections.Counter()
@@ -392,10 +394,13 @@ class TestLayoutSeedingIsSerialized(unittest.TestCase):
 
         @contextlib.contextmanager
         def counting_lock(root=None):
-            # Appended BEFORE the acquire, so the main thread can tell "the second
+            # Signalled BEFORE the acquire, so the main thread can tell "the second
             # entrant has reached the lock" from "it has taken it" -- which is
             # what makes this handshake a wait rather than a sleep.
-            reached.append(True)
+            with count_guard:
+                reached.append(True)
+                if len(reached) >= 2:
+                    second_reached.set()
             with real_lock(root):
                 yield
 
@@ -431,11 +436,8 @@ class TestLayoutSeedingIsSerialized(unittest.TestCase):
                 second = threading.Thread(target=run)
                 entrants.append(second)
                 second.start()
-                deadline = time.monotonic() + 60
-                while len(reached) < 2 and time.monotonic() < deadline:
-                    time.sleep(0.01)
-                self.assertGreaterEqual(len(reached), 2,
-                                        "the second entrant never reached the lock")
+                self.assertTrue(second_reached.wait(60),
+                                "the second entrant never reached the lock")
             finally:
                 # A failed assertion above leaves an entrant parked in
                 # ``release.wait``, and an entrant that outlives this test writes
@@ -642,3 +644,139 @@ class TestLayoutLockFileIsGuarded(unittest.TestCase):
                          f"the refusal must still precede the open: {order}")
         self.assertEqual(opened, [False],
                          "this platform has no pinned open to make")
+
+
+class TestTheGuardsComeFromTheBackendSdk(unittest.TestCase):
+    """Each file guard the store delegates is the backend SDK's public name.
+
+    So a check the gateway tightens reaches the app with the wheel, and none is a
+    private ``kiro_crew`` function looked up by a spelling that moves.
+    """
+
+    def test_every_delegated_guard_is_the_sdks(self):
+        from kiro_crew.apps import backend_sdk
+
+        delegated = {
+            "_runtime_restrict": "restrict_to_owner",
+            "_runtime_file_lock": "file_lock",
+            "_runtime_open_creating": "open_create_or_existing",
+            "_runtime_ensure_directory": "ensure_owner_only_dir",
+            "_runtime_is_link": "is_link_or_junction",
+            "_replace": "replace_with_retry",
+            "_runtime_pin_parent": "pin_parent",
+            "_runtime_supports_pinned_walk": "supports_pinned_walk",
+            "_PinnedPathRefusal": "PinnedPathRefusal",
+            "read_bytes_nofollow": "read_bytes_nofollow",
+        }
+        for attr, name in delegated.items():
+            with self.subTest(attr=attr):
+                self.assertIs(getattr(store, attr), getattr(backend_sdk, name))
+
+    def test_a_pinned_walk_refusal_reaches_callers_as_the_stores_own(self):
+        """The SDK's refusal is not an ``OSError``; callers catch the store's ELOOP."""
+
+        def refuse(_path, *, what):
+            raise store._PinnedPathRefusal(f"{what}: a component is a link")
+
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        with mock.patch.object(store, "_runtime_pin_parent", refuse):
+            with self.assertRaises(store.LinkedAncestorRefusal) as caught:
+                store.pin_record_dir(tmp)
+        self.assertEqual(caught.exception.errno, errno.ELOOP)
+
+
+class TestRemoveTreeWaitsOutABrieflyHeldFile(unittest.TestCase):
+    """``remove_tree``: the user-initiated deletes' Windows sharing-violation retry.
+
+    A Windows delete of a file another process holds open raises WinError 32 (33
+    for a byte-range lock), which clears once the holder lets go. The hold is
+    modelled by ``winerror`` on any OS, since POSIX unlinks an open file, and the
+    backoff is zeroed so no test sleeps.
+    """
+
+    HINT = "Close the program that has it open, then try again."
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.tree = self.tmp / "tree"
+        (self.tree / "sub").mkdir(parents=True)
+        self.held_file = self.tree / "sub" / "held.txt"
+        self.held_file.write_text("x", encoding="utf-8")
+        backoff = mock.patch.object(store, "_REMOVE_BACKOFF_SECONDS", 0)
+        backoff.start()
+        self.addCleanup(backoff.stop)
+
+    def _held(self, times, winerror=32):
+        """``shutil.rmtree`` failing *times* times the way a held file fails it."""
+        real_rmtree = shutil.rmtree
+        calls: list[object] = []
+
+        def rmtree(path, *args, **kwargs):
+            calls.append(path)
+            if len(calls) <= times:
+                exc = PermissionError(errno.EACCES, "held", str(self.held_file))
+                exc.winerror = winerror
+                raise exc
+            return real_rmtree(path, *args, **kwargs)
+
+        return calls, mock.patch("shutil.rmtree", side_effect=rmtree)
+
+    def test_a_file_held_briefly_is_waited_out(self):
+        calls, held = self._held(times=2)
+        with held:
+            store.remove_tree(self.tree, retry_hint=self.HINT)
+        self.assertEqual(len(calls), 3)
+        self.assertFalse(self.tree.exists())
+
+    def test_a_byte_range_lock_is_waited_out_too(self):
+        calls, held = self._held(times=1, winerror=33)
+        with held:
+            store.remove_tree(self.tree, retry_hint=self.HINT)
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(self.tree.exists())
+
+    def test_a_file_held_past_the_budget_names_it_and_the_hint(self):
+        calls, held = self._held(times=10**6)
+        with held:
+            with self.assertRaises(PermissionError) as caught:
+                store.remove_tree(self.tree, retry_hint=self.HINT)
+        self.assertEqual(len(calls), store._REMOVE_MAX_ATTEMPTS)
+        message = str(caught.exception)
+        self.assertIn(f"{self.held_file} is held open by another process", message)
+        self.assertIn(self.HINT, message)
+        self.assertTrue(self.tree.is_dir(), "the tree stays for a later delete to finish")
+
+    def test_any_other_permission_error_is_not_retried(self):
+        """A real refusal (POSIX, or a Windows denial that is no hold) raises at once."""
+        calls, held = self._held(times=10**6, winerror=None)
+        with held:
+            with self.assertRaises(PermissionError) as caught:
+                store.remove_tree(self.tree, retry_hint=self.HINT)
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn(self.HINT, str(caught.exception))
+
+    def test_a_thread_running_an_event_loop_gets_no_wait(self):
+        calls, held = self._held(times=10**6)
+
+        async def on_the_loop():
+            store.remove_tree(self.tree, retry_hint=self.HINT)
+
+        with held:
+            with self.assertRaises(PermissionError) as caught:
+                asyncio.run(on_the_loop())
+        self.assertEqual(len(calls), 1)
+        self.assertIn(self.HINT, str(caught.exception))
+
+    def test_a_link_at_the_path_is_removed_never_traversed(self):
+        """A link or junction is unlinked; the directory it names keeps every file.
+
+        ``make_dir_link`` stages a junction on Windows (which needs no privilege)
+        and a symlink elsewhere.
+        """
+        link = self.tmp / "link"
+        make_dir_link(link, self.tree)
+        store.remove_tree(link, retry_hint=self.HINT)
+        self.assertFalse(os.path.lexists(link))
+        self.assertEqual(self.held_file.read_text(encoding="utf-8"), "x")

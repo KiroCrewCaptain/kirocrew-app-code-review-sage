@@ -404,4 +404,6 @@ export interface FollowupStart {
   agent: string
   folder_id: string
   title: string
+  /** The gateway's id of the review turn the NEW chat resumes; empty for a chat that exists. */
+  resume?: string
 }

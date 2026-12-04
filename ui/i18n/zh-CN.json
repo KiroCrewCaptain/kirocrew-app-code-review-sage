@@ -379,6 +379,8 @@
       },
       "lib": {
         "format": {
+          "cause_engine_kiro_cli": "审查者没有启动：Code Review Sage 无法在 Kiro CLI 上审查。Kiro CLI 读取文件时不会询问，因此在那里无法把审查限制在它自己的文件夹内。审查在 Kiro Crew 的默认引擎 KAS 上运行：请把代理后端（agent.acp_backend）设为 kas，或删除该设置，然后重新开始审查。",
+          "cause_engine_unsupported": "审查者没有启动：Code Review Sage 暂不支持在这个引擎上审查。审查在 Kiro Crew 的默认引擎 KAS 上运行：请把代理后端（agent.acp_backend）设为 kas，或删除该设置，然后重新开始审查。",
           "cause_no_agent_cli": "评审器根本没启动——这台主机上没找到 kiro-cli 可执行文件。装上它，或者把它加进 PATH。",
           "cause_no_record": "评审器跑完了，但没有记录任何发现。",
           "cause_record_incomplete": "评审器写下了发现记录，但在评审完成前就停了。",

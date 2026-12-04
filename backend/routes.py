@@ -3,9 +3,9 @@
 Kicks off the two-stage review driver **in-process** (no LLM orchestrator), so
 the Phase 1 -> Phase 2 switch AND the finalize step (report -> archive -> clean)
 are guaranteed to run as Python, never left to an LLM session that can deviate.
-The only LLM work is the per-change gate/deep tasks the driver dispatches to a
-reusable worker pool (``sage_lib/review_pool.py``) — long-lived ACP sessions reused
-across CRs, not per-CR ``/api/spawn`` sub-agents — so reviews run silently.
+The only LLM work is the per-change review tasks the driver dispatches to the
+gateway's turn pool (``sage_lib/review_pool.py``): one unattended pooled turn of
+this app's own reviewer agent per task, held to the task's own work dir.
 
 Why this exists: when an LLM orchestrator session was merely *asked* to shell
 ``review_driver.py``, it could instead run Phase 1 inline and stop — leaving a
@@ -44,16 +44,13 @@ from typing import Any
 
 from aiohttp import web
 
+from ..sage_lib import _host as _lib_host
 from . import _host
 from ._host import (  # noqa: F401 - names the composed parts read off this module
     LoopBoundLock,
     Route,
     atomic_write,
-    hooks,
-    home_owner_of,
     loads_user_json,
-    model_registry,
-    next_folder_order,
     read_bytes_with_retry,
 )
 
@@ -67,6 +64,7 @@ from ..sage_lib import (  # noqa: E402
     adapters,
     discovery,
     followup,
+    gateway_api,
     learning,
     pipeline,
     report,
@@ -108,11 +106,6 @@ _CANCELLED: set[str] = set()
 _PROGRESS_LOCK = threading.Lock()
 # Keep strong refs to background tasks so they aren't garbage-collected mid-flight.
 _TASKS: set[asyncio.Task] = set()  # type: ignore[type-arg]
-# Dashboard state, captured at route registration. A finished run notifies the
-# bell feed, and that happens in a background task with no ``request`` in scope —
-# so the state has to be reachable without one. Populated lazily and treated as
-# optional everywhere (tests register routes on a bare aiohttp app).
-_APP_STATE: dict[str, Any] = {}
 
 
 async def require_owner_dashboard_request(request: web.Request, operation: str) -> Any:
@@ -144,6 +137,7 @@ from .routes_parts.namespaces import (  # noqa: E402,F401
     _handle_consolidate,
     _handle_learnings,
     _handle_namespaces,
+    _without_fence,
 )
 from .routes_parts.publishing import (  # noqa: E402,F401
     _DISMISS_REASON_MAX,
@@ -202,9 +196,9 @@ from .routes_parts.run_threads import (  # noqa: E402,F401
     _run_id_param,
 )
 from .routes_parts.settings import (  # noqa: E402,F401
+    _MAX_MODELS,
     _handle_settings,
-    _known_models,
-    _load_known_models,
+    _host_models,
     _load_review_section,
     _valid_model,
     _write_review_section,
@@ -224,16 +218,11 @@ _facade_compose(
 )
 
 
-# Computed once at import (the registry is immutable after load). A module-level
-# constant so the settings validator and the /settings enumerator share one list.
-_KNOWN_MODELS: list[str] = _load_known_models()
-
-
 # Namespaces with a merge in flight. Consolidation replaces the whole ruleset, so
 # two concurrent merges could interleave writes and lose patterns; the claim is
 # held for the life of the request rather than per-write.
 # A consolidated ruleset is a handful of short patterns; anything larger is not
-# a merge result. Bounds the read of an LLM-written file.
+# a merge result. Bounds the merge's reply and the two files it is given.
 _MERGE_MAX_BYTES = 256 * 1024
 
 _CONSOLIDATING: set[str] = set()
@@ -244,20 +233,24 @@ _CONSOLIDATE_STATE: dict[str, dict] = {}
 
 
 # --- follow-up sessions -----------------------------------------------------
-# A finished review can be asked about later. Its session transcript is kept (see
-# ``sage_lib/followup.py``) and a follow-up RESUMES it as an ordinary chat
-# session, so the reviewer's own reasoning comes back cold from disk and the
+# A finished review can be asked about later. The gateway kept its transcript as this
+# app's own pooled turn (``sage_lib/followup.py``), and a follow-up RESUMES it as the
+# person's own chat, so the reviewer's own reasoning comes back cold from disk and the
 # conversation from then on is a normal session: it survives restarts, is filed in
 # the sidebar, and its tool use runs through the dashboard's approval pipeline.
 #
-# This app's part is deliberately small — validate, seed the resume, and hand back
-# what the slot needs. Creating the slot itself stays with the dashboard's own
-# endpoint so slot policy (agent binding, workspace, title redaction, ownership)
-# has exactly one implementation.
+# This app's part is deliberately small: validate, ready the chat through the
+# gateway (``ctx.chat_launch.prepare``: the key, the declared folder, the record), and
+# hand back what the page's ``createChat`` needs. Creating the chat stays with the
+# gateway, which seeds the resume as part of that create, once.
 
-# How often kept transcripts are aged out. They are the largest thing this app
-# leaves on disk and a closed tab reports nothing, so this cannot be lazy.
+# How often follow-up offers past the gateway's record lifetime are retired.
 _FOLLOWUP_SWEEP_INTERVAL = 3600.0
+
+#: ``ChatLaunchRefused.code`` values this route answers as its own codes
+#: (``kiro_crew.apps.chat_launch_sdk``: ``KEY_TAKEN``, ``TRANSCRIPT_GONE``).
+_LAUNCH_KEY_TAKEN = "key_taken"
+_LAUNCH_TRANSCRIPT_GONE = "transcript_gone"
 
 
 def _chat_params(run_id: str, change_id: str) -> str:
@@ -265,6 +258,23 @@ def _chat_params(run_id: str, change_id: str) -> str:
     if not run_id or not change_id:
         return "chat_params_required"
     return ""
+
+
+def _chat_launch() -> Any | None:
+    """The bound context's ``ctx.chat_launch`` when it can prepare a chat."""
+    launch = _lib_host.seam("chat_launch")
+    return launch if callable(getattr(launch, "prepare", None)) else None
+
+
+async def _prepare_followup(slot_key: str, resume: str = "") -> tuple[Any | None, str]:
+    """``(prepared launch, "")``, or ``(None, refusal code)`` from the gateway."""
+    launch = _chat_launch()
+    if launch is None:
+        return None, "followup_unavailable"
+    try:
+        return await launch.prepare(slot_key, resume=resume), ""
+    except PermissionError as exc:  # ChatLaunchRefused
+        return None, str(getattr(exc, "code", "") or "followup_unavailable")
 
 
 async def _handle_chat_get(request: web.Request) -> web.Response:
@@ -286,9 +296,9 @@ async def _handle_chat_get(request: web.Request) -> web.Response:
         run_live = run is not None and _is_live(run)
     desc, reason = await asyncio.to_thread(
         followup.resumable, run_id, change_id)
-    # A run still in flight is not offerable even with a descriptor on disk: its
-    # first pass may be superseded by a second, which retires that descriptor and
-    # leaves an already-open conversation pointing at findings the run replaced.
+    # A run still in flight is not offerable even with a pointer on disk: its first
+    # pass may be superseded by a second, which retires that pointer and leaves an
+    # already-open conversation pointing at findings the run replaced.
     if run_live:
         desc, reason = None, followup.ERR_RUN_LIVE
     slot_key = followup.slot_key(run_id, change_id)
@@ -305,77 +315,10 @@ async def _handle_chat_get(request: web.Request) -> web.Response:
         # Whether that session already exists. Without it the panel invites a
         # returning user to "open" a conversation they already had, with no trace
         # of it -- which reads as the review having lost it.
-        "followup_open": bool(desc is not None
-                              and _followup_session_exists(slot_key)),
+        # Read from this app's own pointer, which a follow-up start marks: asking
+        # the gateway would ready the chat's folder as a side effect of a status read.
+        "followup_open": bool(desc is not None and desc.get("opened")),
     })
-
-
-def _followup_session_exists(slot_key: str) -> bool:
-    """Whether a chat session for this review is actually in the sidebar.
-
-    Read from the SLOT, never from the session map. The two are independent and
-    the map deliberately outlives the slot: closing a tab pops it from the slot
-    table but keeps its mapping so a later resume can reload the conversation. So
-    a mapping proves a session once existed, not that one exists now -- and this
-    answer decides whether the panel offers to continue a conversation or to
-    create it, which in turn decides whether the slot is handed a title and a
-    folder. Deriving it from the map made a closed session read as open, so the
-    recreate that followed omitted both and landed unfiled under the placeholder
-    title.
-
-    Reads the slot table directly because the dashboard exposes no read-only
-    existence check; absent state (tests, a bare app) answers False, which is the
-    safe direction -- it offers to create, and creating is idempotent.
-    """
-    slots = getattr(_APP_STATE.get("state"), "_slots", None)
-    if not isinstance(slots, dict):
-        return False
-    return slot_key in slots
-
-
-async def _ensure_followup_folder(state: Any) -> str:
-    """Find-or-create the folder follow-up sessions are filed under.
-
-    Through ``mutate_folders`` so find-then-create is one transaction: two tabs
-    starting a follow-up at the same moment would otherwise each miss the other's
-    folder and build a duplicate. Idempotent — an existing folder is adopted and
-    nothing is written.
-    """
-    def _create_or_adopt(folders: list[dict]) -> tuple[bool, str]:
-        for f in folders:
-            if str(f.get("name", "")).strip() != followup.FOLDER_NAME:
-                continue
-            # A mate's home, or a folder inside one, holds only that mate's
-            # sessions, so a follow-up never adopts one.
-            if home_owner_of(folders, str(f.get("id") or "")):
-                continue
-            # Re-engaging the folder clears `hidden`, matching the folder CRUD
-            # handler's own unhide-on-assign rule.
-            if f.get("hidden"):
-                f["hidden"] = False
-                return True, str(f.get("id", ""))
-            return False, str(f.get("id", ""))
-        folder = {
-            "id": uuid.uuid4().hex[:12],
-            "name": followup.FOLDER_NAME,
-            "order": next_folder_order(folders),
-            "collapsed": False,
-            "hidden": False,
-            "parent_id": "",
-            "project_dir": "",
-            # Same stamp the dashboard's own folder creators write; the sidebar's
-            # ``created`` folder sort reads it.
-            "created_at": time.time(),
-        }
-        folders.append(folder)
-        return True, str(folder["id"])
-
-    try:
-        return str(await state.mutate_folders(_create_or_adopt))
-    except Exception:  # noqa: BLE001 - filing is a nicety, the session is not
-        logger.warning("code-review-sage: follow-up folder write failed",
-                       exc_info=True)
-        return ""
 
 
 def _change_title(run_id: str, change_id: str) -> str:
@@ -390,12 +333,12 @@ def _change_title(run_id: str, change_id: str) -> str:
 
 
 async def _handle_followup_start(request: web.Request) -> web.Response:
-    """POST .../followup {run_id, change_id} — prepare a session on this review.
+    """POST .../followup {run_id, change_id} — ready the person's chat on this review.
 
-    Returns what the caller hands to ``POST /api/chat/slots``: the derived slot
-    key, the agent the review ran as, the folder to file it in, and a title. The
-    resume itself is already armed when this returns, so the slot's first turn
-    loads the reviewer's transcript.
+    Returns what the page hands to ``createChat``: the derived slot key, the agent the
+    review ran as, the folder to file it in, a title and the resume id the create
+    seeds, once, as the new chat's first resume. For a chat that already exists the
+    resume is empty: the page only opens it again.
     """
     owner_denied = await require_owner_dashboard_request(request, "code_review_sage.followup_start")
     if owner_denied is not None:
@@ -422,8 +365,8 @@ async def _handle_followup_start(request: web.Request) -> web.Response:
              "error": "the review this belongs to was deleted"}, status=409)
     if run_live:
         # A first pass can be superseded by a second one in the same run, and that
-        # retires the descriptor. Opening now would hand the user a conversation
-        # whose findings the run then replaces, with nothing saying so.
+        # retires the pointer. Opening now would hand the user a conversation whose
+        # findings the run then replaces, with nothing saying so.
         return web.json_response(
             {"code": followup.ERR_RUN_LIVE,
              "error": "this review is still running"}, status=409)
@@ -438,67 +381,56 @@ async def _handle_followup_start(request: web.Request) -> web.Response:
         if reason == followup.ERR_TRANSCRIPT_GONE:
             return web.json_response(
                 {"code": followup.ERR_TRANSCRIPT_GONE,
-                 "error": "the reviewer's session is no longer on disk"},
+                 "error": "the reviewer's session is no longer kept"},
                 status=409)
         return web.json_response(
             {"code": followup.ERR_NO_DESCRIPTOR,
              "error": "this review did not keep a resumable session"},
             status=409)
 
-    state = _APP_STATE.get("state")
-    sessions = getattr(state, "sessions", None)
-    if sessions is None or not hasattr(sessions, "seed_conversation"):
-        return web.json_response(
-            {"code": "followup_unavailable",
-             "error": "sessions are not available in this context"}, status=503)
-
     slot_key = followup.slot_key(run_id, change_id)
-    # The session-map key a dashboard slot resolves its resume from. Seeded before
-    # the slot exists on purpose: the key is derived, so the mapping can be armed
-    # first and the slot's very first turn already resumes.
-    session_key = f"dashboard:{slot_key}"
-    # A slot that already carries a mapping is left alone. Re-seeding would point
-    # a follow-up conversation back at the review's own starting transcript and
-    # discard everything discussed since.
-    mapped = await asyncio.to_thread(sessions.resumable_sid, session_key)
-    if not mapped:
-        await asyncio.to_thread(
-            sessions.seed_conversation, session_key, desc["sid"],
-            provider=desc["provider"], cwd=desc["cwd"])
-        # Read back rather than trust the write: the session map self-prunes an
-        # entry whose files are gone, so this doubles as the last check that the
-        # transcript is still there. Refusing here is the point — a slot created
-        # without a mapping resumes nothing and then answers anyway, with no idea
-        # what was reviewed.
-        mapped = await asyncio.to_thread(sessions.resumable_sid, session_key)
-    if not mapped:
+    prepared, code = await _prepare_followup(slot_key, desc["resume"])
+    resume = ""
+    folder_id = ""
+    agent = desc["agent"] or review_pool.REVIEW_AGENT
+    if prepared is not None:
+        resume = str(getattr(prepared, "resume", "") or "")
+        folder_id = str(getattr(prepared, "folder_id", "") or "")
+        agent = str(getattr(prepared, "agent", "") or agent)
+    elif code == _LAUNCH_KEY_TAKEN:
+        # The chat already exists: the page opens it again, with no resume and no
+        # folder, so a conversation the person renamed or moved stays as they left it.
+        pass
+    elif code == _LAUNCH_TRANSCRIPT_GONE:
         return web.json_response(
             {"code": followup.ERR_TRANSCRIPT_GONE,
-             "error": "the reviewer's session is no longer on disk"}, status=409)
-
-    folder_id = ""
-    if hasattr(state, "mutate_folders"):
-        folder_id = await _ensure_followup_folder(state)
+             "error": "the reviewer's session is no longer kept"}, status=409)
+    else:
+        return web.json_response(
+            {"code": "followup_unavailable",
+             "error": f"the gateway could not ready the chat ({code})"}, status=503)
+    await asyncio.to_thread(followup.mark_opened, run_id, change_id)
     title = followup.slot_title(
         change_id, await asyncio.to_thread(_change_title, run_id, change_id))
     return web.json_response({
         "ok": True,
         "slot_key": slot_key,
-        "agent": desc["agent"],
+        "agent": agent,
         "folder_id": folder_id,
         "title": title,
+        "resume": resume,
     })
 
 
 async def _followup_sweep_loop() -> None:
-    """Age out kept transcripts forever, so they cannot accumulate unbounded."""
+    """Retire follow-up offers past the gateway's record lifetime, forever."""
     while True:
         try:
             await asyncio.sleep(_FOLLOWUP_SWEEP_INTERVAL)
             dropped = await asyncio.to_thread(followup.prune)
             if dropped:
                 logger.info(
-                    "code-review-sage: dropped %d idle review transcript(s)",
+                    "code-review-sage: retired %d follow-up offer(s)",
                     dropped)
         except asyncio.CancelledError:  # pragma: no cover - shutdown
             raise
@@ -566,17 +498,9 @@ def register_routes(ctx: Any) -> list[Route]:
     ``_RUNS``. The layout self-heal, the orphan reap and the transcript sweeper are
     :func:`on_startup`'s, off the loop.
 
-    The dashboard state is cached so a finished run can push a bell notification
-    from a background task (no request in scope there). A gateway that hands no
-    application (``ctx.http_app``) leaves it absent, and every read site treats it
-    as optional. What this gateway lacks is reported through ``ctx.health``.
+    What this gateway lacks is reported through ``ctx.health``.
     """
     _host.bind(ctx)
-    state = _host.dashboard_state(ctx)
-    if state is not None:
-        _APP_STATE["state"] = state
-    else:
-        _APP_STATE.pop("state", None)
     data_dir = getattr(ctx, "data_dir", None)
     if data_dir is not None and Path(data_dir) != store.data_dir():
         # The library derives its data directory from the gateway's data home, the

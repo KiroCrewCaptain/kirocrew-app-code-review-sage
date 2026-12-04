@@ -6,7 +6,8 @@ These cover the endpoints added for the "one review = one thread" rework:
                                  while it has none, ready:true once written)
   * POST   /runs/{id}/cancel   — cooperative cancel (409 non-running, 404 unknown)
   * DELETE /runs/{id}          — dismiss + delete the on-disk run dir (409 live)
-  * POST   /runs/{id}/archive  — re-archive path (existing-slug shortcut, 502 no html)
+  * POST   /runs/{id}/archive  — re-archive path (existing-slug shortcut, 502 no html or a
+                                 refused create, the archive handed the gateway's loop)
   * GET    /recent-repos       — gh-derived repo picker (happy / setup / 502 / validation)
   * GET|POST|DELETE /repos     — pinned-repo round-trip
 
@@ -216,6 +217,52 @@ class TestRunArchive(_RunEndpointBase):
     async def test_archive_unknown_404(self):
         resp = await self.mod._handle_run_archive(_Req(run_id="a3", method="POST"))
         self.assertEqual(resp.status, 404)
+
+    async def test_archive_publishes_on_the_gateways_loop_and_records_the_slug(self):
+        """The archive is created with this app's own token, which ``gateway_api``
+        sends from the gateway's loop; the read runs in a worker thread, so the
+        handler hands the archive the loop it is answering on."""
+        import asyncio
+
+        self.mod._RUNS = [{"run_id": "a4", "status": "done"}]
+        self.mod.report.write_outputs(
+            {"bands": {"red": 0, "yellow": 0, "green": 0}, "rows": [],
+             "generated_at": "2026-01-01T00:00:00Z"},
+            "<html>focus</html>",
+            run_id="a4",
+        )
+        seen: dict = {}
+
+        def _archive(html_body, root=None, *, loop=None):
+            seen.update(html=html_body, loop=loop)
+            return "sage-report-new"
+
+        with unittest.mock.patch.object(self.mod.review_driver, "archive_report", _archive):
+            resp = await self.mod._handle_run_archive(_Req(run_id="a4", method="POST"))
+        self.assertEqual(resp.status, 200)
+        data = json.loads(resp.body)
+        self.assertEqual(data["report_slug"], "sage-report-new")
+        self.assertTrue(data["created"])
+        self.assertIn("focus", seen["html"])
+        self.assertIs(seen["loop"], asyncio.get_running_loop())
+        # Kept on the run and in the report's index, so the next ask is the shortcut.
+        self.assertEqual(self.mod._find_run("a4")["report_slug"], "sage-report-new")
+        self.assertEqual(self.mod.report.read_report(None, "a4")["report_slug"], "sage-report-new")
+
+    async def test_archive_502_when_the_gateway_refuses_the_create(self):
+        """No origin, no token, or a refused create: the run keeps its in-app report."""
+        self.mod._RUNS = [{"run_id": "a5", "status": "done"}]
+        self.mod.report.write_outputs(
+            {"bands": {"red": 0, "yellow": 0, "green": 0}, "rows": [],
+             "generated_at": "2026-01-01T00:00:00Z"},
+            "<html>focus</html>",
+            run_id="a5",
+        )
+        with unittest.mock.patch.object(self.mod.review_driver, "archive_report", return_value=None):
+            resp = await self.mod._handle_run_archive(_Req(run_id="a5", method="POST"))
+        self.assertEqual(resp.status, 502)
+        self.assertEqual(json.loads(resp.body)["code"], "report_archive_failed")
+        self.assertIsNone(self.mod._find_run("a5").get("report_slug"))
 
 
 class TestRunIdSanitization(_RunEndpointBase):

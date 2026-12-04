@@ -379,6 +379,8 @@
       },
       "lib": {
         "format": {
+          "cause_engine_kiro_cli": "리뷰어가 시작되지 않았습니다: Code Review Sage는 Kiro CLI에서는 리뷰할 수 없습니다. Kiro CLI는 묻지 않고 파일을 읽기 때문에 그곳에서는 리뷰를 자체 폴더로 제한할 수 없습니다. 리뷰는 Kiro Crew의 기본 엔진인 KAS에서 실행됩니다. 에이전트 백엔드(agent.acp_backend)를 kas로 설정하거나 이 설정을 지운 다음 리뷰를 다시 시작하세요.",
+          "cause_engine_unsupported": "리뷰어가 시작되지 않았습니다: Code Review Sage는 아직 이 엔진에서 리뷰할 수 없습니다. 리뷰는 Kiro Crew의 기본 엔진인 KAS에서 실행됩니다. 에이전트 백엔드(agent.acp_backend)를 kas로 설정하거나 이 설정을 지운 다음 리뷰를 다시 시작하세요.",
           "cause_no_agent_cli": "리뷰어가 시작되지 못했습니다 — 이 호스트에서 kiro-cli 실행 파일을 찾지 못했습니다. 설치하거나 PATH에 추가하세요.",
           "cause_no_record": "리뷰어가 끝났지만 지적을 기록하지 않았습니다.",
           "cause_record_incomplete": "리뷰어가 지적 기록은 남겼지만 리뷰를 마치기 전에 멈췄습니다.",

@@ -5,9 +5,10 @@ Reviews load ``learned-patterns.md`` only, so a candidate that is never merged h
 no effect at all. Before this endpoint existed the app described consolidation it
 could not perform, and staged learnings sat inert indefinitely.
 
-The merge is a judgment call and runs as one worker turn; the APPLY is
-deterministic. These tests pin that split — a chatty, truncated, or failed turn
-must leave the ruleset exactly as it was.
+The merge is a judgment call and runs as one tool-less turn
+(``ctx.turns.run_oneshot``) whose reply is the merged ruleset; the APPLY is
+deterministic. These tests pin that split — a chatty, empty, oversized or failed
+turn must leave the ruleset and the staged candidates exactly as they were.
 """
 from __future__ import annotations
 
@@ -17,16 +18,20 @@ import shutil
 import tempfile
 import threading
 import time
+import types
 import unittest
 import unittest.mock
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 from aiohttp import web
-from code_review_sage.backend import routes
+from code_review_sage.backend import _host, routes
 from code_review_sage.sage_lib import learning, store
 
-from tests.fixtures import OwnerRequest
+from kiro_crew.testing.synthetic_credentials import github_classic
+from tests.fixtures import SYMLINKS_OK, OwnerRequest
+from tests.harness import make_ctx
+from tests.host_seam_fakes import FakeTurns
 
 
 def _pattern(title: str) -> dict:
@@ -163,265 +168,268 @@ class TestConsolidateEndpoint(_Base):
         self.assertEqual(resp.status, 200)
 
 
+_KEPT = (
+    "# Common\n\n### Kept <!-- scope:common --> <!-- impact:high -->"
+    " <!-- added:2026-01-01T00:00:00Z -->\nStill here.\n"
+)
+
+
+def _merged(*titles: str) -> str:
+    """A merge reply in the on-disk pattern format, one block per title."""
+    return "# Common learned patterns\n\n" + "".join(
+        f"### {t} <!-- scope:common --> <!-- impact:high -->"
+        f" <!-- added:2026-07-29T00:00:00Z -->\nGuidance for {t}.\n"
+        for t in titles
+    )
+
+
 class TestConsolidateMerge(_Base):
-    """The background half: what the worker writes, and what is done with it."""
+    """The background half: the one-shot merge turn, and what is done with its reply.
 
-    def _pool(self, writes: str | None, ok: bool = True, error: str = ""):
-        """Fake the pool so the 'worker' writes (or fails to write) a merge file."""
-        ns_dir = learning._namespace_dir("default")
-        out = Path(ns_dir) / "learned-patterns.merge.md"
+    ``_consolidate_bg`` hands both files to ``ctx.turns.run_oneshot`` in the prompt and
+    applies the reply, the merged ruleset, through ``learning.consolidate_apply``. A
+    reply that is not a usable ruleset, or a turn that fails, leaves the ruleset AND
+    the staged candidates exactly as they were, with the reason in the state the page
+    polls.
+    """
 
-        def dispatch(task, timeout=0, on_activity=None):
-            if writes is not None:
-                out.parent.mkdir(parents=True, exist_ok=True)
-                out.write_text(writes, encoding="utf-8")
-            return {"ok": ok, "output": "done", "error": error}
+    def setUp(self):
+        super().setUp()
+        self.turns = FakeTurns()
+        _host.bind(make_ctx(Path(self.tmp), turns=self.turns))
 
-        pool = AsyncMock()
-        pool.begin_batch = AsyncMock()
-        pool.end_batch = AsyncMock()
-        return dispatch, pool, out
+    def _answer(self, answer):
+        self.turns.oneshot_answer = answer if callable(answer) else (lambda _prompt: answer)
 
-    async def _run(self, writes: str | None, ok: bool = True, error: str = ""):
-        dispatch, pool, out = self._pool(writes, ok, error)
-        with patch.object(routes.review_pool, "get_pool", return_value=pool), \
-                patch.object(routes.review_pool, "make_sync_dispatch",
-                             return_value=dispatch):
-            await routes._consolidate_bg("default")
-        return out
+    def _titles(self) -> list[str]:
+        return [p["title"] for p in learning.list_patterns_for_review()]
 
-    async def test_applies_the_merge_the_worker_wrote(self):
+    def _state(self) -> dict:
+        return routes._CONSOLIDATE_STATE["default"]
+
+    def _assert_unchanged(self, titles: list[str], staged: int) -> None:
+        self.assertEqual(self._titles(), titles)
+        self.assertEqual(learning.candidate_count(), staged)
+        self.assertFalse(self._state()["running"])
+        self.assertTrue(self._state()["error"])
+
+    async def test_the_prompt_carries_both_files(self):
+        learning.consolidate_apply(_KEPT)
+        learning.stage_learning(_pattern("Pending lesson"), "fix_introduce")
+        self._answer(_merged("Kept", "Pending lesson"))
+        await routes._consolidate_bg("default")
+
+        self.assertEqual(len(self.turns.oneshots), 1)
+        call = self.turns.oneshots[0]
+        self.assertEqual(call["label"], "consolidate")
+        prompt = call["prompt"]
+        # The current ruleset and the staged candidate, as their text, not as paths.
+        self.assertIn("Still here.", prompt)
+        self.assertIn("### Kept", prompt)
+        self.assertIn("Pending lesson", prompt)
+        self.assertIn("Guidance for Pending lesson.", prompt)
+        self.assertNotIn(str(learning.common_file()), prompt)
+        self.assertNotIn(str(learning.candidate_file()), prompt)
+        # A merge is a one-shot turn, never a pooled review task.
+        self.assertEqual(self.turns.runs, [])
+
+    async def test_a_good_reply_is_applied(self):
         learning.stage_learning(_pattern("Old lesson"), "fix_introduce")
-        merged = (
-            "# Common learned patterns\n\n"
-            "### Sharpened lesson <!-- scope:common --> <!-- impact:high -->"
-            " <!-- added:2026-07-29T00:00:00Z -->\nGuidance that survived.\n"
-        )
-        await self._run(merged)
-        titles = [p["title"] for p in learning.list_patterns_for_review()]
-        self.assertEqual(titles, ["Sharpened lesson"])
+        self._answer(_merged("Sharpened lesson"))
+        await routes._consolidate_bg("default")
+        self.assertEqual(self._titles(), ["Sharpened lesson"])
         # The candidate is consumed, so the next merge does not redo this one.
         self.assertEqual(learning.candidate_count(), 0)
-        self.assertFalse(routes._CONSOLIDATE_STATE["default"]["running"])
-        self.assertIsNone(routes._CONSOLIDATE_STATE["default"]["error"])
+        self.assertFalse(self._state()["running"])
+        self.assertIsNone(self._state()["error"])
+        self.assertEqual(self._state()["patterns_now"], 1)
 
-    async def test_a_worker_that_wrote_nothing_leaves_the_ruleset_alone(self):
-        # The reviewer's memory must survive a failed merge: this is the case that
-        # would otherwise wipe every learned pattern.
-        learning.consolidate_apply(
-            "# Common\n\n### Kept <!-- scope:common --> <!-- impact:high -->"
-            " <!-- added:2026-01-01T00:00:00Z -->\nStill here.\n")
+    async def test_a_fenced_reply_is_unwrapped(self):
+        """The prompt asks for no fence; a model that adds one anyway still merges, and
+        the fence never lands in the ruleset."""
         learning.stage_learning(_pattern("Pending"), "fix_introduce")
-        await self._run(None, ok=False, error="turn failed")
-        self.assertEqual([p["title"] for p in learning.list_patterns_for_review()],
-                         ["Kept"])
-        # And the candidate is NOT cleared, so nothing staged is lost either.
-        self.assertEqual(learning.candidate_count(), 1)
-        self.assertIn("turn failed", routes._CONSOLIDATE_STATE["default"]["error"])
+        self._answer("```markdown\n" + _merged("Fenced rule") + "```\n")
+        await routes._consolidate_bg("default")
+        self.assertEqual(self._titles(), ["Fenced rule"])
+        self.assertIsNone(self._state()["error"])
+        self.assertNotIn("```", learning.common_file().read_text(encoding="utf-8"))
 
-    async def test_a_failed_worker_that_wrote_a_partial_ruleset_is_refused(self):
-        # The dangerous shape: the turn FAILED, but it had already emitted one
-        # valid pattern. Non-empty and parseable, so only spawn["ok"] can catch it.
-        # Applying it would replace the full ruleset with this fragment and clear
-        # the candidates, losing the omitted rules from both copies.
-        learning.consolidate_apply(
-            "# Common\n\n"
-            "### Kept one <!-- scope:common --> <!-- impact:high -->"
-            " <!-- added:2026-01-01T00:00:00Z -->\nStill here.\n"
-            "### Kept two <!-- scope:common --> <!-- impact:high -->"
-            " <!-- added:2026-01-01T00:00:00Z -->\nAlso still here.\n")
+    async def test_an_empty_reply_leaves_everything_unchanged(self):
+        learning.consolidate_apply(_KEPT)
         learning.stage_learning(_pattern("Pending"), "fix_introduce")
+        for reply in ("", "   \n", "```\n```"):
+            with self.subTest(reply=reply):
+                self._answer(reply)
+                await routes._consolidate_bg("default")
+                self._assert_unchanged(["Kept"], 1)
+                self.assertIn("unchanged", self._state()["error"])
 
-        partial = (
-            "# Common learned patterns\n\n"
-            "### Kept one <!-- scope:common --> <!-- impact:high -->"
-            " <!-- added:2026-01-01T00:00:00Z -->\nStill here.\n"
-        )
-        await self._run(partial, ok=False, error="timed out mid-write")
-
-        # Both rules survive, not just the one the partial file happened to carry.
-        self.assertEqual(
-            sorted(p["title"] for p in learning.list_patterns_for_review()),
-            ["Kept one", "Kept two"])
-        # And the staged candidate is still staged, so nothing pending is lost.
-        self.assertEqual(learning.candidate_count(), 1)
-        self.assertIn("timed out mid-write",
-                      routes._CONSOLIDATE_STATE["default"]["error"])
-
-    async def test_a_successful_worker_still_applies_its_merge(self):
-        # The guard must not refuse legitimate merges: ok=True still applies.
+    async def test_a_reply_that_is_not_text_leaves_everything_unchanged(self):
+        learning.consolidate_apply(_KEPT)
         learning.stage_learning(_pattern("Pending"), "fix_introduce")
-        merged = (
-            "# Common learned patterns\n\n"
-            "### Fresh rule <!-- scope:common --> <!-- impact:high -->"
-            " <!-- added:2026-07-29T00:00:00Z -->\nApplied.\n"
-        )
-        await self._run(merged, ok=True)
-        self.assertEqual([p["title"] for p in learning.list_patterns_for_review()],
-                         ["Fresh rule"])
-        self.assertIsNone(routes._CONSOLIDATE_STATE["default"]["error"])
+        self._answer(lambda _prompt: {"reply": _merged("Not text")})
+        await routes._consolidate_bg("default")
+        self._assert_unchanged(["Kept"], 1)
 
-    async def test_a_learning_staged_during_the_merge_survives(self):
+    async def test_prose_with_no_pattern_leaves_everything_unchanged(self):
+        # The dangerous shape: non-empty, so only the pattern check can refuse it, and
+        # applying it would replace every rule with commentary.
+        learning.consolidate_apply(_KEPT)
+        learning.stage_learning(_pattern("Pending"), "fix_introduce")
+        self._answer("I reviewed the candidates and found nothing worth merging.")
+        await routes._consolidate_bg("default")
+        self._assert_unchanged(["Kept"], 1)
+        self.assertIn("no recognizable patterns", self._state()["error"])
+
+    async def test_a_reply_over_the_size_cap_leaves_everything_unchanged(self):
+        """A consolidated ruleset is a handful of short patterns; a reply larger than
+        ``_MERGE_MAX_BYTES`` is not a merge result, however well it parses."""
+        learning.consolidate_apply(_KEPT)
+        learning.stage_learning(_pattern("Pending"), "fix_introduce")
+        oversized = _merged("Huge rule") + "x" * (routes._MERGE_MAX_BYTES + 1) + "\n"
+        self.assertTrue(learning.parse_patterns(oversized))
+        self._answer(oversized)
+        await routes._consolidate_bg("default")
+        self._assert_unchanged(["Kept"], 1)
+        self.assertNotIn("Huge rule", learning.common_file().read_text(encoding="utf-8"))
+
+    async def test_a_failed_turn_leaves_everything_unchanged(self):
+        learning.consolidate_apply(_KEPT)
+        learning.stage_learning(_pattern("Pending"), "fix_introduce")
+        self._answer(RuntimeError("turn failed"))
+        await routes._consolidate_bg("default")
+        self._assert_unchanged(["Kept"], 1)
+        self.assertIn("turn failed", self._state()["error"])
+        self.assertIn("unchanged", self._state()["error"])
+
+    async def test_a_refused_or_timed_out_turn_is_reported_too(self):
+        learning.stage_learning(_pattern("Pending"), "fix_introduce")
+        for exc in (PermissionError("agent turns are not declared"), asyncio.TimeoutError()):
+            with self.subTest(exc=type(exc).__name__):
+                self._answer(exc)
+                await routes._consolidate_bg("default")
+                self._assert_unchanged([], 1)
+                self.assertNotIn("default", routes._CONSOLIDATING)
+
+    async def test_the_turns_error_text_is_redacted(self):
+        """The error is rendered on the page, and a turn's message can carry what the
+        model read."""
+        learning.stage_learning(_pattern("Pending"), "fix_introduce")
+        secret = github_classic(seed=303)
+        self._answer(RuntimeError(f"the merge echoed {secret}"))
+        await routes._consolidate_bg("default")
+        self.assertNotIn(secret, self._state()["error"])
+
+    async def test_only_the_snapshotted_candidates_are_cleared(self):
         # Staged before the merge: this one IS represented in the merged ruleset.
         learning.stage_learning(_pattern("Known at dispatch"), "fix_introduce")
 
-        ns_dir = learning._namespace_dir("default")
-        out = Path(ns_dir) / "learned-patterns.merge.md"
-        merged = (
-            "# Common learned patterns\n\n"
-            "### Known at dispatch <!-- scope:common --> <!-- impact:high -->"
-            " <!-- added:2026-07-29T00:00:00Z -->\nFolded in.\n"
-        )
-
-        def dispatch(task, timeout=0, on_activity=None):
-            # A concurrent review stages a NEW learning while the merge runs. The
-            # worker has already read the candidate file, so this cannot appear in
-            # `merged` — and must therefore not be cleared by this merge.
+        def answer(_prompt):
+            # A concurrent review stages a NEW learning while the merge runs. The turn
+            # was handed the candidates before this, so it cannot appear in the reply,
+            # and must therefore not be cleared by this merge.
             learning.stage_learning(_pattern("Staged mid-merge"), "fix_introduce")
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_text(merged, encoding="utf-8")
-            return {"ok": True, "output": "done", "error": ""}
+            return _merged("Known at dispatch")
 
-        pool = AsyncMock()
-        pool.begin_batch = AsyncMock()
-        pool.end_batch = AsyncMock()
-        with patch.object(routes.review_pool, "get_pool", return_value=pool), \
-                patch.object(routes.review_pool, "make_sync_dispatch",
-                             return_value=dispatch):
-            await routes._consolidate_bg("default")
+        self._answer(answer)
+        await routes._consolidate_bg("default")
 
-        # The merge landed.
-        self.assertEqual([p["title"] for p in learning.list_patterns_for_review()],
-                         ["Known at dispatch"])
-        # And the concurrently-staged learning is STILL staged, not silently gone.
-        self.assertEqual([p["title"] for p in learning.list_candidate()],
-                         ["Staged mid-merge"])
-        self.assertIsNone(routes._CONSOLIDATE_STATE["default"]["error"])
+        self.assertEqual(self._titles(), ["Known at dispatch"])
+        self.assertEqual([p["title"] for p in learning.list_candidate()], ["Staged mid-merge"])
+        self.assertIsNone(self._state()["error"])
 
     async def test_consolidating_everything_still_empties_the_candidate(self):
         # The selective clear must not leave consumed candidates behind forever.
         learning.stage_learning(_pattern("Only one"), "fix_introduce")
-        merged = (
-            "# Common learned patterns\n\n"
-            "### Only one <!-- scope:common --> <!-- impact:high -->"
-            " <!-- added:2026-07-29T00:00:00Z -->\nFolded in.\n"
-        )
-        await self._run(merged, ok=True)
+        self._answer(_merged("Only one"))
+        await routes._consolidate_bg("default")
         self.assertEqual(learning.candidate_count(), 0)
 
-    async def test_an_empty_merge_file_is_refused(self):
+    async def test_no_one_shot_seam_is_an_error_and_changes_nothing(self):
+        learning.consolidate_apply(_KEPT)
         learning.stage_learning(_pattern("Pending"), "fix_introduce")
-        await self._run("   \n")
-        self.assertEqual(learning.candidate_count(), 1)
-        self.assertTrue(routes._CONSOLIDATE_STATE["default"]["error"])
+        from code_review_sage.sage_lib import _host as lib_host
 
-    async def test_a_symlinked_merge_file_is_refused(self):
-        """The worker writes the merge file, so it can plant a symlink there.
-
-        Following it would copy an arbitrary file into learned-patterns.md, which
-        is rendered in the UI and injected into every later review prompt. The
-        read goes through the hooks chokepoint, which opens O_NOFOLLOW.
-        """
-        secret = Path(self.tmp) / "outside-secret.txt"
-        secret.write_text("### Stolen <!-- scope:common --> <!-- impact:high -->"
-                          " <!-- added:2026-01-01T00:00:00Z -->\nleaked.\n",
-                          encoding="utf-8")
-        learning.consolidate_apply(
-            "# Common\n\n### Kept <!-- scope:common --> <!-- impact:high -->"
-            " <!-- added:2026-01-01T00:00:00Z -->\nStill here.\n")
-        learning.stage_learning(_pattern("Pending"), "fix_introduce")
-
-        ns_dir = learning._namespace_dir("default")
-        out = Path(ns_dir) / "learned-patterns.merge.md"
-
-        def dispatch(task, timeout=0, on_activity=None):
-            out.parent.mkdir(parents=True, exist_ok=True)
-            if out.exists() or out.is_symlink():
-                out.unlink()
-            out.symlink_to(secret)
-            return {"ok": True, "output": "done", "error": ""}
-
-        pool = AsyncMock()
-        pool.begin_batch = AsyncMock()
-        pool.end_batch = AsyncMock()
-        with patch.object(routes.review_pool, "get_pool", return_value=pool), \
-                patch.object(routes.review_pool, "make_sync_dispatch",
-                             return_value=dispatch):
-            await routes._consolidate_bg("default")
-
-        # The ruleset is untouched and nothing from outside leaked into it.
-        titles = [p["title"] for p in learning.list_patterns_for_review()]
-        self.assertEqual(titles, ["Kept"])
-        self.assertNotIn("Stolen", learning.common_file().read_text(encoding="utf-8"))
-        self.assertEqual(learning.candidate_count(), 1)
-
-    async def test_stale_merge_residue_is_not_applied(self):
-        """A crash between the worker's write and the apply leaves the scratch file.
-
-        The next consolidation whose worker produces nothing would otherwise read
-        that stale output, apply it over the live ruleset, and clear a candidate
-        that was never actually merged.
-        """
-        learning.consolidate_apply(
-            "# Common\n\n### Kept <!-- scope:common --> <!-- impact:high -->"
-            " <!-- added:2026-01-01T00:00:00Z -->\nStill here.\n")
-        learning.stage_learning(_pattern("Pending"), "fix_introduce")
-
-        ns_dir = learning._namespace_dir("default")
-        stale = Path(ns_dir) / "learned-patterns.merge.md"
-        stale.parent.mkdir(parents=True, exist_ok=True)
-        stale.write_text(
-            "### Stale <!-- scope:common --> <!-- impact:high -->"
-            " <!-- added:2026-01-01T00:00:00Z -->\nfrom a crashed run.\n",
-            encoding="utf-8")
-
-        def writes_nothing(task, timeout=0, on_activity=None):
-            return {"ok": True, "output": "done", "error": ""}
-
-        pool = AsyncMock()
-        pool.begin_batch = AsyncMock()
-        pool.end_batch = AsyncMock()
-        with patch.object(routes.review_pool, "get_pool", return_value=pool), \
-                patch.object(routes.review_pool, "make_sync_dispatch",
-                             return_value=writes_nothing):
-            await routes._consolidate_bg("default")
-
-        titles = [p["title"] for p in learning.list_patterns_for_review()]
-        self.assertEqual(titles, ["Kept"])
-        self.assertNotIn("Stale", learning.common_file().read_text(encoding="utf-8"))
-        # The candidate is still staged, because nothing was merged.
-        self.assertEqual(learning.candidate_count(), 1)
-
-    async def test_the_scratch_file_is_removed(self):
-        learning.stage_learning(_pattern("A"), "fix_introduce")
-        out = await self._run(
-            "# C\n\n### T <!-- scope:common --> <!-- impact:low -->"
-            " <!-- added:2026-01-01T00:00:00Z -->\nG.\n")
-        # Left behind, the next run would read a stale merge as this run's output.
-        self.assertFalse(out.exists())
+        contexts = {
+            "no ctx.turns": make_ctx(Path(self.tmp)),
+            "a pool but no one-shot": make_ctx(
+                Path(self.tmp), turns=types.SimpleNamespace(pool=lambda **_k: None)
+            ),
+            "an older gateway": make_ctx(
+                Path(self.tmp), turns=self.turns, sdk_level=lib_host.REQUIRED_SDK_LEVEL - 1
+            ),
+        }
+        for label, ctx in contexts.items():
+            with self.subTest(context=label):
+                _host.bind(ctx)
+                await routes._consolidate_bg("default")
+                self._assert_unchanged(["Kept"], 1)
+                self.assertIn("one-shot", self._state()["error"])
+        self.assertEqual(self.turns.oneshots, [])
 
     async def test_the_claim_is_released_even_when_the_merge_fails(self):
         learning.stage_learning(_pattern("A"), "fix_introduce")
         routes._CONSOLIDATING.add("default")
-        with patch.object(routes.review_pool, "get_pool",
-                          side_effect=RuntimeError("no pool")):
+        with patch.object(routes.learning, "candidate_snapshot",
+                          side_effect=RuntimeError("no snapshot")):
             await routes._consolidate_bg("default")
         # Otherwise the namespace could never be consolidated again this process.
         self.assertNotIn("default", routes._CONSOLIDATING)
-        self.assertIn("no pool", routes._CONSOLIDATE_STATE["default"]["error"])
+        self.assertIn("no snapshot", self._state()["error"])
+        self.assertEqual(self.turns.oneshots, [])
+
+    async def test_the_claim_is_released_after_a_good_merge(self):
+        learning.stage_learning(_pattern("A"), "fix_introduce")
+        routes._CONSOLIDATING.add("default")
+        self._answer(_merged("A"))
+        await routes._consolidate_bg("default")
+        self.assertNotIn("default", routes._CONSOLIDATING)
+
+    @unittest.skipUnless(SYMLINKS_OK, "platform forbids unprivileged symlinks")
+    async def test_a_link_planted_at_the_ruleset_is_not_read_into_the_prompt(self):
+        """The prompt carries the files' text, so a ruleset replaced by a link to a
+        file outside the app must not be followed into it."""
+        learning.stage_learning(_pattern("Pending"), "fix_introduce")
+        secret = Path(self.tmp) / "outside-secret.txt"
+        secret.write_text("TOP-SECRET-OUTSIDE-THE-APP\n", encoding="utf-8")
+        live = learning.common_file()
+        live.parent.mkdir(parents=True, exist_ok=True)
+        if live.exists() or live.is_symlink():
+            live.unlink()
+        live.symlink_to(secret)
+        self._answer("not a ruleset")
+        await routes._consolidate_bg("default")
+        # Refusing the merge outright is as good as sending an empty ruleset; what
+        # must never happen is the linked file's text reaching a prompt.
+        for call in self.turns.oneshots:
+            self.assertNotIn("TOP-SECRET-OUTSIDE-THE-APP", call["prompt"])
+        self.assertTrue(self._state()["error"])
+        self.assertEqual(learning.candidate_count(), 1)
 
 
 class TestConsolidationPrompt(unittest.TestCase):
-    def test_the_prompt_names_both_inputs_and_the_output(self):
+    def test_the_prompt_carries_both_files_inline_and_names_the_namespace(self):
         from code_review_sage.sage_lib import review_driver as D
         task = D.build_consolidation_task(
-            "default", "/live.md", "/cand.md", "/out.md")
-        for token in ("/live.md", "/cand.md", "/out.md", "default"):
+            "proj-a", "### Live rule\nlive guidance\n", "### Staged rule\nstaged guidance\n")
+        for token in ("proj-a", "live guidance", "staged guidance"):
             self.assertIn(token, task)
+        # The current ruleset comes before the candidates, each under its own banner.
+        self.assertLess(task.index("live guidance"), task.index("staged guidance"))
+        self.assertLess(task.index("CURRENT ruleset"), task.index("live guidance"))
+        self.assertLess(task.index("PENDING candidates"), task.index("staged guidance"))
+
+    def test_the_prompt_asks_for_the_merged_file_as_the_whole_reply(self):
+        from code_review_sage.sage_lib import review_driver as D
+        task = D.build_consolidation_task("ns", "a", "b")
+        # The reply is applied verbatim, so it must be the file and nothing else.
+        self.assertIn("NOTHING else", task)
+        self.assertIn("no Markdown fence", task)
+        self.assertIn("no tools", task)
 
     def test_the_prompt_forbids_dropping_rules_casually(self):
         from code_review_sage.sage_lib import review_driver as D
-        task = D.build_consolidation_task("ns", "a", "b", "c")
+        task = D.build_consolidation_task("ns", "a", "b")
         # The ruleset IS the reviewer's memory; a merge that silently drops rules
         # loses lessons permanently.
         self.assertIn("Keep every current pattern", task)

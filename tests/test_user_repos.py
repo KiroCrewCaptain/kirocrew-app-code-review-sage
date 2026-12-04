@@ -3,14 +3,16 @@
 
 This is the "list the repos I can actually reach" path, which complements the
 event-feed listing: a repo you own but have not pushed to inside the activity
-window is invisible to the feed and must still be pickable.
+window is invisible to the feed and must still be pickable. The listing runs
+through the gateway (``ctx.github_cli``), driven here by a bound
+:class:`tests.host_seam_fakes.FakeGithubCli` that holds every argv to the
+manifest's declared commands.
 """
 from __future__ import annotations
 
 import json
 import os
 import shutil
-import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -18,19 +20,7 @@ from unittest.mock import patch
 from code_review_sage.sage_lib import discovery, store
 
 from .test_backend_routes import _load_routes_module
-
-#: A fake resolved ``gh`` that is ABSOLUTE on this host; see test_discovery._FAKE_GH.
-_FAKE_GH = os.path.abspath(os.path.join(os.sep, "usr", "bin", "gh"))
-
-
-def _cp(stdout: str = "", returncode: int = 0, stderr: str = ""):
-    """BYTES streams: ``run_gh`` decodes them itself, strictly as UTF-8."""
-    return subprocess.CompletedProcess(
-        args=["gh"],
-        returncode=returncode,
-        stdout=stdout.encode("utf-8") if isinstance(stdout, str) else stdout,
-        stderr=stderr.encode("utf-8") if isinstance(stderr, str) else stderr,
-    )
+from .test_discovery import answering, bind_github_cli
 
 
 def _repo(name: str, owner: str = "acme", **over) -> dict:
@@ -62,9 +52,8 @@ class _Home(unittest.TestCase):
 class TestListUserRepos(_Home):
     def _run(self, rows: list[dict], limit: int = 100):
         jsonl = "\n".join(json.dumps(r) for r in rows)
-        with patch.object(discovery, "gh_bin", return_value=_FAKE_GH), \
-                patch.object(discovery.subprocess, "run", return_value=_cp(stdout=jsonl)):
-            return discovery.list_user_repos(limit=limit)
+        self.cli = bind_github_cli(answering(jsonl))
+        return discovery.list_user_repos(limit=limit)
 
     def test_normalizes_rows(self):
         rows, truncated = self._run([_repo("widgets")])
@@ -76,12 +65,14 @@ class TestListUserRepos(_Home):
             "archived": False, "can_push": True,
         }])
 
-    def test_carries_the_gh_host_that_produced_the_rows(self):
-        with patch.object(
-            discovery, "default_gh_host", return_value="ghe.example.com"
-        ):
+    def test_rows_carry_github_com_the_host_the_gateway_pins(self):
+        # The call names no host and the gateway pins it to github.com, whatever
+        # GH_HOST the gateway's own environment carries, so the rows say github.com.
+        with patch.dict(os.environ, {"GH_HOST": "ghe.example.com"}):
             rows, _ = self._run([_repo("widgets")])
-        self.assertEqual(rows[0]["host"], "ghe.example.com")
+        self.assertEqual(rows[0]["host"], "github.com")
+        self.assertNotIn("--hostname", self.cli.calls[0]["args"])
+        self.assertEqual(self.cli.calls[0]["pin_host"], "")
 
     def test_flags_private_archived_and_readonly(self):
         rows, _ = self._run([_repo("secret", private=True, archived=True, can_push=False)])
@@ -103,33 +94,30 @@ class TestListUserRepos(_Home):
         self.assertTrue(truncated)
 
     def test_requests_pushed_sort_and_all_affiliations(self):
-        captured: dict = {}
-
-        def fake_run(argv, **kw):
-            captured["argv"] = argv
-            return _cp(stdout=json.dumps(_repo("widgets")))
-
-        with patch.object(discovery, "gh_bin", return_value=_FAKE_GH), \
-                patch.object(discovery.subprocess, "run", side_effect=fake_run):
-            discovery.list_user_repos()
-        path = captured["argv"][2]
+        self._run([_repo("widgets")])
+        call = self.cli.calls[0]
+        self.assertEqual(call["command"], "GET user/repos")
+        # One page, never --paginate: the picker is searchable.
+        self.assertEqual(call["args"][0], "api")
+        self.assertEqual(call["args"][2:], ["--jq", discovery._REPO_JQ])
+        path = call["args"][1]
         self.assertIn("sort=pushed", path)
         self.assertIn("direction=desc", path)
         # Collaborator + org repos are exactly the ones the event feed misses.
         self.assertIn("affiliation=owner,collaborator,organization_member", path)
-        self.assertNotIn("shell", captured.get("kw", {}))
 
     def test_limit_is_clamped(self):
-        captured: dict = {}
+        for limit, per_page in ((99999, "per_page=100"), (0, "per_page=1"), (7, "per_page=7")):
+            with self.subTest(limit=limit):
+                self._run([], limit=limit)
+                self.assertIn(per_page + "&", self.cli.calls[0]["args"][1])
+                # The clamped page size is one the declared command admits.
+                self.assertEqual(self.cli.calls[0]["command"], "GET user/repos")
 
-        def fake_run(argv, **kw):
-            captured["argv"] = argv
-            return _cp(stdout="")
-
-        with patch.object(discovery, "gh_bin", return_value=_FAKE_GH), \
-                patch.object(discovery.subprocess, "run", side_effect=fake_run):
-            discovery.list_user_repos(limit=99999)
-        self.assertIn("per_page=100", captured["argv"][2])
+    def test_unparseable_output_is_gh_error(self):
+        self.cli = bind_github_cli(answering("<html>rate limited</html>"))
+        with self.assertRaises(discovery.GhError):
+            discovery.list_user_repos()
 
 
 class TestMyReposEndpoint(_Home, unittest.IsolatedAsyncioTestCase):
@@ -186,6 +174,22 @@ class TestMyReposEndpoint(_Home, unittest.IsolatedAsyncioTestCase):
             out = await self._call()
         self.assertEqual(out["status"], 502)
         self.assertIn("rate limited", out["body"]["error"])
+
+    async def test_a_command_the_owner_has_not_approved_is_setup_required(self):
+        # Through the real discovery code: the gateway's refusal reaches the panel
+        # as setup steps, not an error status.
+        bind_github_cli(answering(refused="command_not_approved"))
+        out = await self._call()
+        self.assertEqual(out["status"], 200)
+        self.assertTrue(out["body"]["setup_required"])
+        self.assertEqual(out["body"]["repos"], [])
+
+    async def test_no_gh_on_the_gateway_host_is_setup_required(self):
+        bind_github_cli(answering(error="gh_unavailable"))
+        out = await self._call()
+        self.assertEqual(out["status"], 200)
+        self.assertTrue(out["body"]["setup_required"])
+        self.assertIn("not installed", out["body"]["error"])
 
     async def test_passes_truncation_through(self):
         with patch.object(self.mod.discovery, "list_user_repos",

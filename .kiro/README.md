@@ -1,15 +1,15 @@
 # .kiro
 
-The review worker runs with this app's folder as its working directory, and Code
-Review Sage writes that worker's Kiro CLI workspace settings here before each
-review session (`.kiro/settings/cli.json`, which carries the review's reasoning
-effort; `sage_lib/review_pool.py`, `_write_effort_overlay`). Nothing in this
-folder is configuration to edit, and the settings file is rewritten on every
-review, so it is never committed (`.gitignore`).
+Kiro Crew's built-in Code Review Sage ran its review worker with the app's folder
+as its working directory, and wrote that worker's Kiro CLI workspace settings here
+before each review session (`.kiro/settings/cli.json`, which carried the review's
+reasoning effort). This app writes nothing here: a review is a pooled turn of the
+gateway, which takes the effort per session and runs in the review's own work dir
+under the app's data directory. The settings file is never committed (`.gitignore`).
 
 This README is committed so the folder is part of the app. When Kiro Crew moves an
 existing built-in Code Review Sage onto this repository, it refuses the move while
 the old folder holds an entry beside `app.json` that the new tree does not ship,
 because the move would delete it. Every built-in install that ran a review has this
-folder, so shipping it lets the move replace it (the next review writes the
-settings again) instead of keeping that user on the built-in.
+folder, so shipping it lets the move replace it instead of keeping that user on the
+built-in.

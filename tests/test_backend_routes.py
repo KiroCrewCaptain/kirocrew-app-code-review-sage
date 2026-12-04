@@ -446,7 +446,9 @@ class TestHandlers(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["runs"][0]["run_id"], "r1")
         self.assertIn("pool", data)
         self.assertGreaterEqual(data["pool"]["max"], 1)        # live occupancy present
-        self.assertIn("starting_max", data["pool"])
+        # The occupancy the page renders: the gateway owns every session now, so
+        # these are this app's own pooled turns, not reviewer subprocesses.
+        self.assertLessEqual({"workers", "idle", "busy", "max", "batches"}, set(data["pool"]))
 
     async def test_runs_reports_the_configured_cap_before_the_first_review(self):
         # The page reads "0 of N reviewers busy" from this before any pool exists;
@@ -464,13 +466,22 @@ class TestHandlers(unittest.IsolatedAsyncioTestCase):
         data = json.loads(resp.body)
         self.assertIn("reviewer", data)
         rv = data["reviewer"]
-        self.assertTrue(rv and rv.get("agent"))
-        self.assertTrue(rv.get("model"))                       # resolved (tracks default)
+        self.assertEqual(rv["agent"], _rp.REVIEW_AGENT)
+        # No configured model: the review asks for none, so the session runs the
+        # reviewer agent's model (or the host's default). No model id is named here.
+        self.assertEqual(rv["model"], "")
+        self.assertEqual(rv["model_source"], "agent-default")
         # effort is surfaced for the UI; with no user override it is the
         # documented default "" (inherit the model/provider default), otherwise
         # one of the concrete levels. Assert the contract, not a fixed level.
         self.assertIn("effort", rv)
         self.assertTrue(rv["effort"] == "" or rv["effort"] in _rp.VALID_EFFORTS)
+
+    async def test_runs_reports_a_configured_model_as_the_configs(self):
+        self.mod._write_review_section({"model": "example-model-1"})
+        data = json.loads((await self.mod._handle_runs(None)).body)
+        self.assertEqual(data["reviewer"]["model"], "example-model-1")
+        self.assertEqual(data["reviewer"]["model_source"], "config")
 
     async def test_review_rejects_empty_input(self):
         class _Req(OwnerRequest):
@@ -540,10 +551,33 @@ class TestNoBareLibNamespacePollution(unittest.TestCase):
                     sys.modules.pop(name, None)
 
 
+#: Model ids of the shapes the dashboard's picker offers. Neutral on purpose: no model
+#: family is named, so nothing here can go stale or be one an account is not served.
+_PICKER_IDS = (
+    "auto",
+    "example-model-1",
+    "provider.example-model-v2:0",
+    "example-model-1[1m]",
+    "org/example-model@2026-01",
+)
+#: Shapes the picker refuses: a traversal, a leading dash, whitespace, shell syntax,
+#: a control character and an overlong id.
+_REFUSED_IDS = (
+    "../../etc/passwd",
+    "-flag",
+    "two words",
+    "x;rm -rf ~",
+    "line\nbreak",
+    "a" * 300,
+)
+
+
 class TestSettingsModelValidation(unittest.TestCase):
-    """The review model written to config.json (and later into the worker
-    cli.json overlay) must be validated against the known-model allowlist so raw
-    request input never reaches the subprocess config (security-controls)."""
+    """The review model written to config.json reaches the review session as its model,
+    so raw request input is held to the shape the dashboard's own picker accepts
+    (``backend_sdk.is_model_picker_id``) before it is persisted. Whether the account
+    can run the id is a question only a session answers, and the pool asks the gateway
+    again before a review opens one: there is no allowlist of known models here."""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -559,21 +593,51 @@ class TestSettingsModelValidation(unittest.TestCase):
             os.environ["KIROCREW_HOME"] = self._old_home
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def test_known_model_accepted(self):
-        known = self.mod._KNOWN_MODELS[0]
-        review = self.mod._write_review_section({"model": known})
-        self.assertEqual(review["model"], known)
+    def test_a_picker_shaped_model_is_accepted_and_persisted(self):
+        for model in _PICKER_IDS:
+            with self.subTest(model=model):
+                review = self.mod._write_review_section({"model": model})
+                self.assertEqual(review["model"], model)
+                self.assertEqual(self.mod._load_review_section()["model"], model)
 
-    def test_unknown_model_rejected(self):
-        with self.assertRaises(ValueError):
-            self.mod._write_review_section({"model": "../../etc/passwd"})
-        with self.assertRaises(ValueError):
-            self.mod._write_review_section({"model": "evil-model-9000"})
+    def test_an_id_of_another_shape_is_rejected_and_nothing_is_written(self):
+        self.mod._write_review_section({"model": "example-model-1"})
+        for model in _REFUSED_IDS:
+            with self.subTest(model=model):
+                with self.assertRaises(ValueError):
+                    self.mod._write_review_section({"model": model})
+        self.assertEqual(self.mod._load_review_section()["model"], "example-model-1")
+
+    def test_the_validator_is_the_gateways_own_shape_check(self):
+        from kiro_crew.apps.backend_sdk import is_model_picker_id
+
+        for model in (*_PICKER_IDS, *_REFUSED_IDS, "", "a" * 255, "a" * 256):
+            with self.subTest(model=model[:20]):
+                self.assertEqual(self.mod._valid_model(model), is_model_picker_id(model))
+
+    def test_a_non_string_is_never_a_model(self):
+        for value in (None, 5, ["auto"], {"model_id": "auto"}):
+            with self.subTest(value=value):
+                self.assertFalse(self.mod._valid_model(value))
+
+    def test_without_the_gateways_check_a_safe_token_rule_applies(self):
+        """An SDK without ``is_model_picker_id``: letters, digits and ``._-:[]/``, up
+        to 128 characters, starting with a letter or a digit as the picker's rule does;
+        anything else is refused rather than passed through."""
+        with unittest.mock.patch.object(self.mod._lib_host, "sdk", lambda name: None):
+            for model in ("auto", "example-model-1[1m]", "org/model:0", "a" * 128):
+                with self.subTest(model=model[:20]):
+                    self.assertTrue(self.mod._valid_model(model))
+            for model in ("a" * 129, "two words", "x;y", "a@b", "a\nb", "", "-x", "../x", "/m"):
+                with self.subTest(model=model[:20]):
+                    self.assertFalse(self.mod._valid_model(model))
 
     def test_empty_model_clears_override(self):
-        self.mod._write_review_section({"model": self.mod._KNOWN_MODELS[0]})
+        self.mod._write_review_section({"model": "example-model-1"})
         review = self.mod._write_review_section({"model": None})
         self.assertIsNone(review["model"])
+        self.mod._write_review_section({"model": "example-model-1"})
+        self.assertIsNone(self.mod._write_review_section({"model": ""})["model"])
 
     def test_both_config_reads_go_through_the_retrying_read(self):
         """the recovery re-read after ``ensure_layout`` is a retrying
@@ -591,6 +655,150 @@ class TestSettingsModelValidation(unittest.TestCase):
             review = self.mod._write_review_section({"effort": ""})
         self.assertEqual(len(calls), 2)
         self.assertEqual(review["effort"], "")
+
+
+class _ModelList:
+    """``ctx.model_list``: records the request it was handed, answers what it was given.
+
+    The gateway's answer is its ``GET /api/models`` handler's ``web.Response`` as is: the
+    rows on a 200, a coded 503 for a signed-out or cold harness.
+    """
+
+    def __init__(self, answer):
+        self.answer = answer
+        self.requests: list = []
+
+    async def __call__(self, request):
+        self.requests.append(request)
+        if isinstance(self.answer, BaseException):
+            raise self.answer
+        return self.answer
+
+
+class TestHostModels(unittest.IsolatedAsyncioTestCase):
+    """The settings dropdown offers the dashboard's own model list (``ctx.model_list``).
+
+    The app keeps no model list of its own: the gateway's is the one every picker shows,
+    for the configured harness and the signed-in account. Whatever it cannot answer
+    reads as an empty list, which the page renders as "Default (agent config)".
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self._old_home = os.environ.get("KIROCREW_HOME")
+        os.environ["KIROCREW_HOME"] = self.tmp
+        self.mod = _load_routes_module()
+        store.ensure_layout()
+
+    def tearDown(self):
+        if self._old_home is None:
+            os.environ.pop("KIROCREW_HOME", None)
+        else:
+            os.environ["KIROCREW_HOME"] = self._old_home
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _bind(self, answer, **over):
+        from code_review_sage.backend import _host
+        from tests.harness import make_ctx
+
+        ctx = make_ctx(Path(self.tmp), **over)
+        seam = _ModelList(answer)
+        ctx.model_list = seam
+        _host.bind(ctx)
+        return seam
+
+    def _rows(self, rows, status=200):
+        from aiohttp import web
+
+        return web.json_response(rows, status=status)
+
+    async def test_the_rows_model_ids_are_offered_in_the_gateways_order(self):
+        request = object()
+        seam = self._bind(
+            self._rows(
+                [
+                    {"model_id": "auto", "name": "Auto"},
+                    {"model_id": "example-model-1[1m]"},
+                    {"model_id": "example-model-2"},
+                ]
+            )
+        )
+        self.assertEqual(
+            await self.mod._host_models(request),
+            ["auto", "example-model-1[1m]", "example-model-2"],
+        )
+        # The route's own request, unchanged: the gateway answers for its caller.
+        self.assertEqual(seam.requests, [request])
+
+    async def test_a_duplicate_an_odd_shape_and_a_non_string_are_dropped(self):
+        self._bind(
+            self._rows(
+                [
+                    {"model_id": "auto"},
+                    {"model_id": "auto"},
+                    {"model_id": "two words"},
+                    {"model_id": 7},
+                    {"name": "no id"},
+                    "example-model-3",
+                    None,
+                ]
+            )
+        )
+        self.assertEqual(await self.mod._host_models(object()), ["auto", "example-model-3"])
+
+    async def test_the_list_is_bounded(self):
+        self._bind(self._rows([{"model_id": f"example-model-{i}"} for i in range(600)]))
+        models = await self.mod._host_models(object())
+        self.assertEqual(len(models), 500)
+        self.assertEqual(models[0], "example-model-0")
+
+    async def test_whatever_the_gateway_cannot_answer_is_an_empty_list(self):
+        from aiohttp import web
+
+        answers = {
+            "signed out": self._rows({"code": "harness_signed_out"}, status=503),
+            "raises": RuntimeError("harness is cold"),
+            "not json": web.Response(text="<html>", status=200),
+            "an object": self._rows({"models": ["auto"]}),
+        }
+        for label, answer in answers.items():
+            with self.subTest(answer=label):
+                self._bind(answer)
+                self.assertEqual(await self.mod._host_models(object()), [])
+
+    async def test_no_seam_or_an_older_gateway_offers_nothing(self):
+        from code_review_sage.backend import _host
+        from code_review_sage.sage_lib import _host as lib_host
+
+        _host.bind(types.SimpleNamespace(sdk_level=lib_host.REQUIRED_SDK_LEVEL))
+        self.assertEqual(await self.mod._host_models(object()), [])
+        seam = self._bind(self._rows([{"model_id": "auto"}]),
+                          sdk_level=lib_host.REQUIRED_SDK_LEVEL - 1)
+        self.assertEqual(await self.mod._host_models(object()), [])
+        self.assertEqual(seam.requests, [])
+
+    async def test_the_settings_view_offers_the_gateways_list(self):
+        self._bind(self._rows([{"model_id": "auto"}, {"model_id": "example-model-1"}]))
+
+        class _Get:
+            method = "GET"
+
+        resp = await self.mod._handle_settings(_Get())
+        self.assertEqual(resp.status, 200)
+        data = json.loads(resp.body)
+        self.assertEqual(data["models"], ["auto", "example-model-1"])
+        self.assertEqual(list(data["efforts"]), list(_rp.VALID_EFFORTS))
+        self.assertIn("default", data["namespaces"])
+
+    async def test_the_settings_view_still_answers_with_no_list(self):
+        self._bind(self._rows({"code": "harness_signed_out"}, status=503))
+
+        class _Get:
+            method = "GET"
+
+        resp = await self.mod._handle_settings(_Get())
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(json.loads(resp.body)["models"], [])
 
 
 class TestLearningsEndpoint(unittest.IsolatedAsyncioTestCase):

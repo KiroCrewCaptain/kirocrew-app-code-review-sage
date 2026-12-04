@@ -1,12 +1,10 @@
-"""Backend-route tests: a worker's result record is validated before it is adopted.
+"""Backend-route tests: a review's result record is validated before it is written.
 
-Adoption is all-or-nothing. A record that names another change, breaks the schema, or holds
-a value of the wrong shape or type (a non-numeric count or line, a prose finding field or
-phase-one value that is not a string, a malformed nested object) is refused, and the existing
-record stays intact.
+A record that breaks the schema, or holds a value of the wrong shape or type (a
+non-numeric count or line, a prose finding field or phase-one value that is not a string,
+a malformed nested object) is refused by the contract every writer and reader applies.
 """
 
-import json
 import typing
 import unittest
 
@@ -14,125 +12,13 @@ import pytest
 from code_review_sage.sage_lib import results, store
 
 
-class TestAdoptionValidatesBeforeItWrites:
-    """Adoption must be all-or-nothing.
-
-    The ``O_TRUNC`` write that closes the symlink hole is not atomic: a malformed
-    payload truncates whatever valid record is already filed, and ``read_result``
-    then raises on the wreckage, so no retry can recover it. Validate first, write
-    via rename.
-    """
-
-    def _stage(self, tmp_path, change_id, body):
-        shared = results.results_dir(tmp_path, None)
-        shared.mkdir(parents=True, exist_ok=True)
-        (shared / f"{results.safe_change_id(change_id)}.json").write_text(body, encoding="utf-8")
-
-    def _good(self, cid="CR-1", yellow=1):
-        """A record that satisfies the real contract (REQUIRED_TOP/PHASE1).
-
-        The earlier minimal fixture passed the envelope checks but was never a
-        valid record, so it could not exercise adoption once the schema gate went
-        in — the contract is what write_result has always enforced.
-        """
-        import json as _json
-
-        return _json.dumps(
-            {
-                "schema": "code-review-sage-result",
-                "version": 1,
-                "change_id": cid,
-                "platform": "github",
-                "repo_identity": "github.com/o/r",
-                "phase1": {"gate_verdict": "PASS", "design_risk": "low", "criticality": "low"},
-                "counts": {"red": 0, "yellow": yellow},
-            }
-        )
-
-    def test_malformed_output_leaves_the_existing_record_intact(self, tmp_path):
-        store.ensure_layout(tmp_path)
-
-        # A valid record is adopted first.
-        self._stage(tmp_path, "CR-1", self._good(yellow=3))
-        assert results.adopt_from_shared("CR-1", tmp_path, "run-1") is True
-        before = results.read_result("CR-1", tmp_path, "run-1")
-        assert before and before["counts"]["yellow"] == 3
-
-        # Then the poster leaves malformed JSON for the same change.
-        self._stage(tmp_path, "CR-1", "{not json at all")
-        assert results.adopt_from_shared("CR-1", tmp_path, "run-1") is False
-
-        # The valid record survived and is still readable — the retry path works.
-        after = results.read_result("CR-1", tmp_path, "run-1")
-        assert after == before, "a malformed payload destroyed the valid record"
-
-    def test_a_record_violating_the_schema_is_refused(self, tmp_path):
-        store.ensure_layout(tmp_path)
-        # `phase1: []` is dict-shaped at the top level but carries a list where an
-        # object belongs. The report reads it as rec.get("phase1", {}).get(...),
-        # which raises on a list — the present-but-wrong-type case a default
-        # cannot rescue, and the whole run fails.
-        bad = json.dumps(
-            {
-                "schema": "code-review-sage-result",
-                "version": 1,
-                "change_id": "CR-1",
-                "platform": "github",
-                "repo_identity": "github.com/o/r",
-                "phase1": [],
-            }
-        )
-        self._stage(tmp_path, "CR-1", bad)
-        assert results.adopt_from_shared("CR-1", tmp_path, "run-1") is False
-        assert results.read_result("CR-1", tmp_path, "run-1") is None
-
-    def test_an_unknown_gate_verdict_is_refused(self, tmp_path):
-        store.ensure_layout(tmp_path)
-        bad = json.dumps(
-            {
-                "schema": "code-review-sage-result",
-                "version": 1,
-                "change_id": "CR-1",
-                "platform": "github",
-                "repo_identity": "github.com/o/r",
-                "phase1": {
-                    "gate_verdict": "LOOKS_FINE",
-                    "design_risk": "low",
-                    "criticality": "low",
-                },
-            }
-        )
-        self._stage(tmp_path, "CR-1", bad)
-        assert results.adopt_from_shared("CR-1", tmp_path, "run-1") is False
-
-    def test_a_record_naming_another_change_is_refused(self, tmp_path):
-        store.ensure_layout(tmp_path)
-        # Filed under CR-1 but claiming to be CR-9: accepting it would attribute
-        # CR-9's findings to CR-1 in the report.
-        self._stage(tmp_path, "CR-1", self._good("CR-9"))
-        assert results.adopt_from_shared("CR-1", tmp_path, "run-1") is False
-        assert results.read_result("CR-1", tmp_path, "run-1") is None
-
-    def test_a_json_array_is_refused(self, tmp_path):
-        store.ensure_layout(tmp_path)
-        self._stage(tmp_path, "CR-1", '[{"change_id": "CR-1"}]')
-        assert results.adopt_from_shared("CR-1", tmp_path, "run-1") is False
-
-    def test_no_temp_files_are_left_behind(self, tmp_path):
-        store.ensure_layout(tmp_path)
-        self._stage(tmp_path, "CR-1", self._good())
-        assert results.adopt_from_shared("CR-1", tmp_path, "run-1") is True
-        rd = results.results_dir(tmp_path, "run-1")
-        assert not list(rd.glob(".adopt-*")), "adoption left a temp file behind"
-
-
-class TestAdoptionRejectsMalformedNestedShapes:
+class TestValidationRejectsMalformedNestedShapes:
     """Validation must reject nested values the render path dereferences.
 
     `validate_result` checked that `phase1` was an object and `findings` a list,
     but not that `counts` / `blast_radius` were objects or that each finding entry
     was one. A worker writing `"counts": [1]` therefore passed validation, was
-    adopted, and then aborted the run with an AttributeError when `counts.get()`
+    recorded, and then aborted the run with an AttributeError when `counts.get()`
     ran at render time -- the review was already paid for and produced no report.
     """
 
@@ -183,59 +69,6 @@ class TestAdoptionRejectsMalformedNestedShapes:
         store.ensure_layout(tmp_path)
         with pytest.raises(ValueError, match="counts must be an object"):
             results.write_result(self._record(counts=[1]), tmp_path, "run-v1")
-
-
-class TestAdoptionRequiresAnExactChangeIdentity:
-    """Adoption must compare change ids EXACTLY, not through `safe_change_id`.
-
-    That sanitizer is lossy by design — it produces a filename stem — so
-    comparing the sanitized forms accepted a record naming a genuinely different
-    change. `GH-acme-service/api-1` and `GH-acme-service_api-1` both reduce to
-    `GH-acme-service_api-1`, so a worker record for the first was filed as the
-    second and the report attributed its findings to the wrong pull request.
-    """
-
-    def _record(self, cid):
-        return {
-            "schema": "code-review-sage-result",
-            "version": 1,
-            "change_id": cid,
-            "platform": "github",
-            "repo_identity": "github.com/acme/service_api",
-            "phase1": {"gate_verdict": "PASS", "design_risk": "low", "criticality": "low"},
-            "counts": {"red": 0, "yellow": 0},
-            "findings": [],
-        }
-
-    def test_a_record_naming_a_different_change_is_refused(self, tmp_path):
-        from code_review_sage.sage_lib import results, store
-
-        store.ensure_layout(tmp_path)
-        want = "GH-acme-service_api-1"
-        other = "GH-acme-service/api-1"  # different change, same stem
-        assert results.safe_change_id(other) == results.safe_change_id(want)
-        assert other != want
-
-        shared = results.results_dir(tmp_path, None)
-        shared.mkdir(parents=True, exist_ok=True)
-        (shared / f"{results.safe_change_id(want)}.json").write_text(
-            json.dumps(self._record(other)), encoding="utf-8"
-        )
-
-        assert results.adopt_from_shared(want, tmp_path, "run-x1") is False
-
-    def test_an_exact_match_is_still_adopted(self, tmp_path):
-        from code_review_sage.sage_lib import results, store
-
-        store.ensure_layout(tmp_path)
-        want = "GH-acme-service_api-1"
-        shared = results.results_dir(tmp_path, None)
-        shared.mkdir(parents=True, exist_ok=True)
-        (shared / f"{results.safe_change_id(want)}.json").write_text(
-            json.dumps(self._record(want)), encoding="utf-8"
-        )
-
-        assert results.adopt_from_shared(want, tmp_path, "run-x2") is True
 
 
 class TestCountValuesMustBeNumeric:

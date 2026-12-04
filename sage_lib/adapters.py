@@ -264,17 +264,17 @@ def _is_gitlab_host(host: str) -> bool:
     """Whether ``host`` is gitlab.com or a self-managed GitLab instance the
     operator listed in the dashboard's ``dashboard.gitlab_hosts``.
 
-    Only picks a refusal's wording, never admits a host. Reads ``config.json``,
-    so a caller on the event loop offloads the parse that reaches it. The
-    gateway's config loader is looked up at call time (``_host``); a host
-    without it, or an unreadable config, knows only gitlab.com."""
+    Only picks a refusal's wording, never admits a host. May read ``config.json``,
+    so a caller on the event loop offloads the parse that reaches it. The list is
+    the gateway's own read (``gitlab_hosts``, SDK level 22); a host without it, or
+    an unreadable config, knows only gitlab.com."""
     if host in _GITLAB_HOSTS:
         return True
-    config_cls = _host.attr("kiro_crew.config.loader", "KiroCrewConfig")
-    if config_cls is None:
+    gitlab_hosts = _host.sdk("gitlab_hosts")
+    if gitlab_hosts is None:
         return False
     try:
-        listed = config_cls.load().dashboard.gitlab_hosts
+        listed = gitlab_hosts()
     except Exception:  # config unreadable: wording only
         return False
     # An entry may carry a port (``host:8443``); a parsed hostname never does.

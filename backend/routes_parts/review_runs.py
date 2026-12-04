@@ -17,7 +17,6 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from ..routes import (
-        _APP_STATE,
         _CANCELLED,
         _LOCK,
         _RUN_LOCK,
@@ -31,6 +30,7 @@ if TYPE_CHECKING:
         _release_claims,
         _save_runs,
         adapters,
+        gateway_api,
         logger,
         pipeline,
         require_owner_dashboard_request,
@@ -44,34 +44,25 @@ if TYPE_CHECKING:
 async def _run_review_bg(run: dict, changes: list[str]) -> None:
     """Run the (blocking) driver in a worker thread; update the run record.
 
-    The driver owns the whole lifecycle: review task -> report -> archive ->
-    clean. Each task is dispatched to the shared, reusable worker pool
-    (``review_pool``) — long-lived ACP sessions, not per-CR ``/api/spawn``
-    sub-agents — so reviews run silently (no agent card, no ``:lock:``, no Slack
-    relay) and warm workers are reused across CRs with a clean-slate reset
-    between them.
+    The driver owns the whole lifecycle: work dir -> review task -> report ->
+    archive -> clean. Each task is one unattended pooled turn of this app's own
+    reviewer agent on the gateway's turn pool (``review_pool``), held to its own
+    work dir, so a review runs with nobody watching and every call it makes is the
+    gateway's to approve or refuse.
 
-    Whole runs ARE serialized against each other, and reviews within a run run one
-    at a time. Neither is a performance choice: results come back through
-    ``data/results/<change_id>.json``, which is SHARED across runs, so two live runs
-    are two writers to one path and a prompt-injected worker could get its findings
-    adopted by the other run. Run-scoped subtrees narrow that window but do not
-    close it, because the hand-back still crosses the shared path. Serializing is
-    what makes adoption attributable.
-
-    The cost is real and worth stating: a second review waits for the first. The
-    exchange is a shared-path race for latency, and until the hand-back stops going
-    through a shared path, latency is the right thing to give up."""
+    Whole runs are serialized against each other, and reviews within a run run one
+    at a time. The record comes back in the reviewer's bound response, never through
+    a shared path, but the run registry, the reviewed-head index and the published
+    report are shared, and one at a time keeps a run's claims and its report its
+    own. The cost is real: a second review waits for the first."""
     run_id = str(run.get("run_id") or "")
     try:
         async with _RUN_LOCK:
-            # Serialize the WHOLE run, not just the claim. Workers hand results back
-            # through `data/results/<change_id>.json`, which is shared across runs
-            # (`publish_to_shared` writes to `results_dir(root, None)`), so two live runs
-            # means two writers to one path. The claim cannot substitute for this: it
-            # coordinates honest runs, while a prompt-injected worker writes whatever
-            # change id it likes and a concurrent run then adopts findings it did not
-            # produce. Concurrent starts queue here instead of interleaving.
+            # Serialize the WHOLE run, not just the claim. The run registry, the
+            # reviewed-head index and the published report are shared across runs, so
+            # two live runs means two writers to each. The claim cannot substitute for
+            # this: it only keeps two runs off the same pull request. Concurrent starts
+            # queue here instead of interleaving.
             # Inner guard, still worth holding: two runs reviewing the same PR, and
             # re-reviewing a head a just-finished run already delivered.
             changes = await asyncio.to_thread(_claim_changes_under_lock, run, changes)
@@ -89,29 +80,12 @@ async def _run_review_bg(run: dict, changes: list[str]) -> None:
             pool = review_pool.get_pool()
             dispatch = review_pool.make_sync_dispatch(loop, pool)
 
-            # Bracket the batch: begin_batch() lazily spawns the ONE shared runtime;
-            # end_batch() (in finally) kills it once this run's reviews all drain — so
-            # the subprocess (and its memory) lives exactly as long as the batch. The
-            # holder is reference-counted, so a run and a concurrent learning merge or
-            # comment post share one runtime and the last one out tears it down.
-            #
-            # Runtime preflight, read ONCE and reused: when the host cannot spawn a
-            # reviewer (no kiro-cli, ACP runtime unimportable) the batch is never
-            # opened — begin_batch would raise inside the spawn with a generic
-            # message — and the same verdict is handed to run_review, which fails
-            # every change fast with a reason naming the missing runtime. One
-            # reading keeps the bracket and the driver's verdict consistent.
-            # Offloaded: the executable resolution stats candidates across every
-            # PATH entry, and one stale network mount there would stall the loop.
+            # Runtime preflight, read ONCE and reused: when this gateway offers the
+            # app no unattended pooled turns, the batch is never opened and the same
+            # verdict is handed to run_review, which fails every change fast with a
+            # reason naming what is missing. `batch_open` is tracked separately so a
+            # refused bracket never calls end_batch() on a batch that never opened.
             runtime_error = await asyncio.to_thread(review_pool.runtime_preflight)
-            # `begin_batch` is the only thing that can answer the sandbox question,
-            # because the delegation decision is made inside the spawn (on Windows
-            # Kiro Crew has no native backend, so a review is confined only when
-            # kiro-cli's own sandbox takes it). A refusal is therefore reported
-            # through the SAME channel as a missing kiro-cli — every change fails
-            # fast with a reason naming the config key — instead of escaping as an
-            # undiscriminated run error. `batch_open` is tracked separately so a
-            # refused spawn never calls end_batch() on a batch that never opened.
             batch_open = False
             if not runtime_error:
                 try:
@@ -124,18 +98,12 @@ async def _run_review_bg(run: dict, changes: list[str]) -> None:
                     review_driver.run_review,
                     changes,  # type: ignore[attr-defined]
                     dispatch=dispatch,
+                    archiver=review_driver.archive_report_on(loop),
                     progress=_make_progress(run),
                     run_id=run_id,
                     cancelled=lambda: run_id in _CANCELLED,
                     preflight=lambda: runtime_error,
-                    # One reviewer at a time. Workers share the staging directory and
-                    # each has shell and file tools, so two running at once means one
-                    # can write another change's record between that change's slot
-                    # being cleared and its own worker writing -- attacker-controlled
-                    # findings attributed to the victim pull request. Serializing makes
-                    # "the record in this slot" mean "written by the worker just
-                    # dispatched". Restoring parallelism needs per-dispatch staging
-                    # whose path a sibling worker cannot guess.
+                    # One reviewer at a time (see the docstring).
                     concurrency=1,
                 )
             finally:
@@ -277,9 +245,6 @@ async def _notify_finished(run: dict) -> None:
     status = run.get("status")
     if status not in ("done", "error"):
         return
-    state = _APP_STATE.get("state")
-    if state is None or not hasattr(state, "notify"):
-        return
     bands = ((run.get("summary") or {}).get("report") or {}).get("bands") or {}
     red, yellow = int(bands.get("red", 0) or 0), int(bands.get("yellow", 0) or 0)
     if status == "error":
@@ -294,14 +259,9 @@ async def _notify_finished(run: dict) -> None:
         title = "Code review ready"
         body = f"{_run_headline(run)} — " + (", ".join(parts) if parts else "nothing flagged")
     try:
-        # state.notify() is the never-raises legacy adapter over the notification
-        # bus; run it off the event loop because its delivery sink persists to disk.
-        await asyncio.to_thread(
-            state.notify,
-            "agent",
-            title,
-            body,
-        )
+        # The push route every app may call, on the channel the manifest declares;
+        # the gateway names this app as the source.
+        await gateway_api.push_notification(title, body)
     except Exception:  # pragma: no cover - best effort
         logger.debug("code-review-sage: run-finished notification failed", exc_info=True)
 
@@ -392,11 +352,10 @@ def _record_reviewed(run: dict) -> None:
     # parallel `changes` (URLs) so we can intersect the two keyings and index
     # ONLY the PRs whose deep review recorded a result AND whose draft was
     # actually delivered are indexed. `post_ok` alone is insufficient: it only
-    # means the poster AGENT's turn ended normally, not that `gh api` succeeded
-    # (a 422 / network error can still end the turn cleanly). So additionally
-    # require the poster to have persisted at least the EXPECTED comment count
+    # means the create answered, not that the draft GitHub now holds is the one
+    # sent. So additionally require at least the EXPECTED comment count
     # (`posted_comments >= posting_expected`, both written by the deep-review
-    # branch). A failed/partial post leaves posted_comments below expected -> the
+    # branch, `posted_comments` only once the read-back confirmed the draft). A failed/partial post leaves posted_comments below expected -> the
     # PR is NOT indexed and is re-reviewed next time (fail-safe: re-review, never
     # silent-skip a PR that was never really delivered).
     changes = run.get("changes") or []
@@ -591,7 +550,7 @@ async def _handle_runs(request: web.Request) -> web.Response:
     pool: dict | None = None
     try:
         pool = review_pool.pool_stats()
-        if not pool.get("runtime_alive"):
+        if not pool.get("batches"):
             # With no batch in flight the pool's own cap is a default or the last
             # batch's; the next batch uses the configured one, so show that.
             # It reads config.json, hence off the loop.

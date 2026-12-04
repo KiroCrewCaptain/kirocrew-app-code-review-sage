@@ -439,6 +439,8 @@
       },
       "lib": {
         "format": {
+          "cause_engine_kiro_cli": "Le relecteur n'a pas démarré : Code Review Sage ne peut pas relire avec Kiro CLI. Kiro CLI lit les fichiers sans demander, donc une relecture ne peut pas y être limitée à son propre dossier. Les relectures s'exécutent sur KAS, le moteur par défaut de Kiro Crew : définis le backend de l'agent (agent.acp_backend) sur kas, ou retire ce réglage, puis relance la relecture.",
+          "cause_engine_unsupported": "Le relecteur n'a pas démarré : Code Review Sage ne peut pas encore relire avec ce moteur. Les relectures s'exécutent sur KAS, le moteur par défaut de Kiro Crew : définis le backend de l'agent (agent.acp_backend) sur kas, ou retire ce réglage, puis relance la relecture.",
           "cause_no_agent_cli": "Le relecteur n’a jamais démarré — aucun exécutable kiro-cli n’a été trouvé sur cet hôte. Installe-le, ou ajoute-le au PATH.",
           "cause_no_record": "Le relecteur a terminé mais n’a enregistré aucun constat.",
           "cause_record_incomplete": "Le relecteur a écrit un enregistrement de constats mais s’est arrêté avant de terminer la revue.",

@@ -2,9 +2,10 @@
 
 Ported from Kiro Crew's ``test/test_sage_backend_routes_coverage.py``, which
 covered handlers the app's own suite never exercised: the repo-discovery pair (``repo-prs`` /
-``review-repo``), the review-settings read/write path, namespace create/delete,
-the learnings view, the comment-posting background task, and the notification
-helpers a finished run pushes to the bell feed.
+``review-repo``), the review-settings read/write path and the model list it offers,
+namespace create/delete, the learnings view, the comment-posting background task and
+the publish route end to end, and the notifications a finished run pushes through
+the gateway (``gateway_api.push_notification``).
 
 Harness matches the app suite's ``test_run_endpoints.py`` exactly: a private
 copy of the routes module is loaded by file path inside the app package,
@@ -14,8 +15,11 @@ minimal fake request rather than a live aiohttp client -- they only read
 ``request.method`` / ``request.query`` / ``request.match_info`` /
 ``request.json()``, so no socket is ever bound.
 
-Everything that would reach ``gh``, the network, or a real worker pool is
-stubbed; those paths are covered for their branching, not for their upstream.
+Everything that would reach ``gh``, the network, or the gateway's turn pool is
+stubbed; those paths are covered for their branching, not for their upstream. The
+one ``gh`` path driven end to end goes through ``tests/host_seam_fakes.FakeGithubCli``
+bound as ``ctx.github_cli``, which holds every argv to the manifest's declared
+commands with the gateway's own matcher.
 """
 from __future__ import annotations
 
@@ -28,13 +32,16 @@ import tempfile
 import unittest
 import unittest.mock
 from pathlib import Path
+from types import SimpleNamespace
 
 from aiohttp import web
 
-from code_review_sage.sage_lib import learning, store
+from code_review_sage.sage_lib import _host as lib_host
+from code_review_sage.sage_lib import learning, results, store
 from tests.backend_routes_helpers import _load_routes_module as _load_copy
 from tests.fixtures import OwnerRequest
-from tests.harness import mount
+from tests.harness import make_ctx, mount
+from tests.host_seam_fakes import FakeGithubCli, GhResult
 
 
 def _load_routes_module():
@@ -62,31 +69,17 @@ class _Req(OwnerRequest):
         return self._body
 
 
-class _Notifier:
-    """Records bell notifications instead of persisting them."""
+class _Pushes:
+    """Stands in for ``gateway_api.push_notification(title, body)``; records each push."""
 
     def __init__(self, *, boom=False):
-        self.calls: list[tuple] = []
+        self.calls: list[tuple[str, str]] = []
         self._boom = boom
 
-    def notify(self, channel, title, body):
+    async def __call__(self, title, body):
         if self._boom:
-            raise RuntimeError("sink unavailable")
-        self.calls.append((channel, title, body))
-
-
-class _FakePool:
-    """The two batch hooks ``_post_comments_bg`` awaits on the review pool."""
-
-    def __init__(self):
-        self.began = 0
-        self.ended = 0
-
-    async def begin_batch(self):
-        self.began += 1
-
-    async def end_batch(self):
-        self.ended += 1
+            raise RuntimeError("push route unavailable")
+        self.calls.append((title, body))
 
 
 def _body(resp) -> dict:
@@ -129,6 +122,16 @@ class _SageRoutesBase(unittest.IsolatedAsyncioTestCase):
 
     def _cfg_path(self) -> Path:
         return store.data_dir() / "config.json"
+
+    def _patch_push(self, pushes: "_Pushes"):
+        """Route this module's notifications to *pushes* instead of the gateway."""
+        return unittest.mock.patch.object(self.mod.gateway_api, "push_notification", pushes)
+
+    async def _drain(self, before: set) -> None:
+        """Await the background tasks a handler started, bounded, instead of yielding."""
+        started = set(self.mod._TASKS) - before
+        if started:
+            await asyncio.wait_for(asyncio.gather(*started), timeout=30)
 
 
 # ── run-level error/headline helpers ──
@@ -214,8 +217,12 @@ class TestRunPayloadCarriesReasonToken(_SageRoutesBase):
     behind rather than about a helper's return value.
     """
 
-    def _drive(self, summary: dict) -> dict:
-        """Run ``_run_review_bg`` against a stub driver returning ``summary``."""
+    def _drive(self, summary: dict, *, push: "_Pushes | None" = None) -> dict:
+        """Run ``_run_review_bg`` against a stub driver returning ``summary``.
+
+        With *push*, the run's real ``_notify_finished`` runs and its push lands
+        there; without, the notification is stubbed out.
+        """
         run: dict = {"run_id": "r1", "changes": ["https://x/pull/1"],
                      "change_ids": ["c1"], "status": "running"}
 
@@ -238,8 +245,11 @@ class TestRunPayloadCarriesReasonToken(_SageRoutesBase):
                     unittest.mock.patch.object(self.mod, name, fn))
             stack.enter_context(unittest.mock.patch.object(
                 self.mod, "_save_runs", unittest.mock.AsyncMock()))
-            stack.enter_context(unittest.mock.patch.object(
-                self.mod, "_notify_finished", unittest.mock.AsyncMock()))
+            if push is None:
+                stack.enter_context(unittest.mock.patch.object(
+                    self.mod, "_notify_finished", unittest.mock.AsyncMock()))
+            else:
+                stack.enter_context(self._patch_push(push))
             stack.enter_context(unittest.mock.patch.object(
                 self.mod.review_pool, "runtime_preflight", lambda: ""))
             stack.enter_context(unittest.mock.patch.object(
@@ -291,6 +301,28 @@ class TestRunPayloadCarriesReasonToken(_SageRoutesBase):
                            "per_change": [{}]})
         self.assertEqual(run["status"], "done")
         self.assertNotIn("reason", run)
+
+    def test_a_finished_run_pushes_its_notification_through_the_gateway(self):
+        """The bell notification is the gateway's push route, with title and body."""
+        pushes = _Pushes()
+        run = self._drive({"ok": True, "changes": 1, "cancelled": 0,
+                           "result_records": 1, "deep_reviewed": 1,
+                           "per_change": [{}],
+                           "report": {"bands": {"red": 1, "yellow": 2}}},
+                          push=pushes)
+        self.assertEqual(run["status"], "done")
+        headline = self.mod._run_headline(run)
+        self.assertEqual(pushes.calls, [
+            ("Code review ready", f"{headline} — 1 needs review, 2 worth a glance"),
+        ])
+
+    def test_a_failed_run_pushes_its_cause(self):
+        pushes = _Pushes()
+        run = self._drive(self._nothing_recorded("review_record_incomplete"), push=pushes)
+        self.assertEqual(run["status"], "error")
+        ((title, body),) = pushes.calls
+        self.assertEqual(title, "Code review failed")
+        self.assertIn(run["error"], body)
 
     def test_reason_is_absent_not_blank_when_no_record_carried_one(self):
         # A reader must not have to tell an empty-string token apart from a
@@ -345,97 +377,95 @@ class TestRunHeadline(_SageRoutesBase):
 
 
 class TestNotifyFinished(_SageRoutesBase):
+    """A finished run's bell notification: the gateway's push route, best-effort."""
+
     async def test_non_terminal_status_is_silent(self):
-        notifier = _Notifier()
-        self.mod._APP_STATE["state"] = notifier
-        await self.mod._notify_finished({"status": "running", "changes": ["a"]})
-        await self.mod._notify_finished({"status": "cancelled", "changes": ["a"]})
-        self.assertEqual(notifier.calls, [])
+        pushes = _Pushes()
+        with self._patch_push(pushes):
+            await self.mod._notify_finished({"status": "running", "changes": ["a"]})
+            await self.mod._notify_finished({"status": "cancelled", "changes": ["a"]})
+        self.assertEqual(pushes.calls, [])
 
-    async def test_missing_state_is_a_noop(self):
-        self.mod._APP_STATE.pop("state", None)
-        await self.mod._notify_finished({"status": "done", "changes": ["a"]})
-
-    async def test_state_without_notify_is_a_noop(self):
-        self.mod._APP_STATE["state"] = object()
+    async def test_a_gateway_the_app_cannot_call_is_swallowed(self):
+        # No token and no origin: the real push helper refuses, and the run never
+        # hears about it.
+        lib_host.bind(SimpleNamespace())
         await self.mod._notify_finished({"status": "done", "changes": ["a"]})
 
     async def test_error_run_reports_its_error(self):
-        notifier = _Notifier()
-        self.mod._APP_STATE["state"] = notifier
-        await self.mod._notify_finished(
-            {"status": "error", "repo": "acme/repo", "changes": ["a"],
-             "error": "gh exited 128"})
-        (_channel, title, body) = notifier.calls[0]
+        pushes = _Pushes()
+        with self._patch_push(pushes):
+            await self.mod._notify_finished(
+                {"status": "error", "repo": "acme/repo", "changes": ["a"],
+                 "error": "gh exited 128"})
+        (title, body), = pushes.calls
         self.assertEqual(title, "Code review failed")
-        self.assertIn("gh exited 128", body)
+        self.assertEqual(body, "acme/repo · 1 PR — gh exited 128")
 
     async def test_error_run_without_error_text_uses_a_default(self):
-        notifier = _Notifier()
-        self.mod._APP_STATE["state"] = notifier
-        await self.mod._notify_finished(
-            {"status": "error", "repo": "acme/repo", "changes": ["a"]})
-        self.assertIn("did not complete", notifier.calls[0][2])
+        pushes = _Pushes()
+        with self._patch_push(pushes):
+            await self.mod._notify_finished(
+                {"status": "error", "repo": "acme/repo", "changes": ["a"]})
+        self.assertIn("did not complete", pushes.calls[0][1])
 
     async def test_done_run_summarizes_bands(self):
-        notifier = _Notifier()
-        self.mod._APP_STATE["state"] = notifier
-        await self.mod._notify_finished({
-            "status": "done", "repo": "acme/repo", "changes": ["a", "b"],
-            "summary": {"report": {"bands": {"red": 2, "yellow": 1}}},
-        })
-        (_channel, title, body) = notifier.calls[0]
+        pushes = _Pushes()
+        with self._patch_push(pushes):
+            await self.mod._notify_finished({
+                "status": "done", "repo": "acme/repo", "changes": ["a", "b"],
+                "summary": {"report": {"bands": {"red": 2, "yellow": 1}}},
+            })
+        (title, body), = pushes.calls
         self.assertEqual(title, "Code review ready")
         self.assertIn("2 needs review", body)
         self.assertIn("1 worth a glance", body)
 
     async def test_done_run_with_clean_bands_says_nothing_flagged(self):
-        notifier = _Notifier()
-        self.mod._APP_STATE["state"] = notifier
-        await self.mod._notify_finished(
-            {"status": "done", "repo": "acme/repo", "changes": ["a"]})
-        self.assertIn("nothing flagged", notifier.calls[0][2])
+        pushes = _Pushes()
+        with self._patch_push(pushes):
+            await self.mod._notify_finished(
+                {"status": "done", "repo": "acme/repo", "changes": ["a"]})
+        self.assertIn("nothing flagged", pushes.calls[0][1])
 
     async def test_notification_failure_never_propagates(self):
-        self.mod._APP_STATE["state"] = _Notifier(boom=True)
-        await self.mod._notify_finished(
-            {"status": "done", "repo": "acme/repo", "changes": ["a"]})
+        with self._patch_push(_Pushes(boom=True)):
+            await self.mod._notify_finished(
+                {"status": "done", "repo": "acme/repo", "changes": ["a"]})
 
 
 class TestNotifyPosted(_SageRoutesBase):
-    async def test_missing_state_is_a_noop(self):
-        self.mod._APP_STATE.pop("state", None)
-        await self.mod._notify_posted({"changes": ["a"]}, 3, False)
-
-    async def test_state_without_notify_is_a_noop(self):
-        self.mod._APP_STATE["state"] = object()
+    async def test_a_gateway_the_app_cannot_call_is_swallowed(self):
+        lib_host.bind(SimpleNamespace())
         await self.mod._notify_posted({"changes": ["a"]}, 3, False)
 
     async def test_success_pluralizes_the_comment_count(self):
-        notifier = _Notifier()
-        self.mod._APP_STATE["state"] = notifier
-        await self.mod._notify_posted({"repo": "acme/repo", "changes": ["a"]}, 1, False)
-        await self.mod._notify_posted({"repo": "acme/repo", "changes": ["a"]}, 2, False)
-        self.assertIn("1 comment on", notifier.calls[0][2])
-        self.assertIn("2 comments on", notifier.calls[1][2])
+        pushes = _Pushes()
+        with self._patch_push(pushes):
+            await self.mod._notify_posted({"repo": "acme/repo", "changes": ["a"]}, 1, False)
+            await self.mod._notify_posted({"repo": "acme/repo", "changes": ["a"]}, 2, False)
+        self.assertEqual([title for title, _ in pushes.calls],
+                         ["Review comments posted", "Review comments posted"])
+        self.assertIn("1 comment on", pushes.calls[0][1])
+        self.assertIn("2 comments on", pushes.calls[1][1])
 
     async def test_failure_reports_the_post_error(self):
-        notifier = _Notifier()
-        self.mod._APP_STATE["state"] = notifier
-        await self.mod._notify_posted(
-            {"repo": "acme/repo", "changes": ["a"], "post_error": "gh 403"}, 0, True)
-        self.assertEqual(notifier.calls[0][1], "Posting review comments failed")
-        self.assertIn("gh 403", notifier.calls[0][2])
+        pushes = _Pushes()
+        with self._patch_push(pushes):
+            await self.mod._notify_posted(
+                {"repo": "acme/repo", "changes": ["a"], "post_error": "gh 403"}, 0, True)
+        self.assertEqual(pushes.calls[0][0], "Posting review comments failed")
+        self.assertIn("gh 403", pushes.calls[0][1])
 
     async def test_failure_without_error_text_uses_a_default(self):
-        notifier = _Notifier()
-        self.mod._APP_STATE["state"] = notifier
-        await self.mod._notify_posted({"repo": "acme/repo", "changes": ["a"]}, 0, True)
-        self.assertIn("did not complete", notifier.calls[0][2])
+        pushes = _Pushes()
+        with self._patch_push(pushes):
+            await self.mod._notify_posted({"repo": "acme/repo", "changes": ["a"]}, 0, True)
+        self.assertIn("did not complete", pushes.calls[0][1])
 
     async def test_notification_failure_never_propagates(self):
-        self.mod._APP_STATE["state"] = _Notifier(boom=True)
-        await self.mod._notify_posted({"repo": "acme/repo", "changes": ["a"]}, 1, False)
+        with self._patch_push(_Pushes(boom=True)):
+            await self.mod._notify_posted({"repo": "acme/repo", "changes": ["a"]}, 1, False)
 
 
 # ── repo discovery: GET repo-prs ──
@@ -574,9 +604,10 @@ class TestReviewRepoHandler(_RepoHandlerBase):
         }
         with self._patch_prs([_PR_A, _PR_B]), self._patch_index(index), \
                 self._patch_driver():
+            before = set(self.mod._TASKS)
             resp = await self.mod._handle_review_repo(
                 _Req(method="POST", body={"repo": "https://github.com/acme/repo"}))
-            await asyncio.sleep(0)
+            await self._drain(before)
         payload = _body(resp)
         self.assertEqual(payload["status"], "running")
         self.assertEqual(payload["changes"], [_PR_B["url"]])
@@ -594,10 +625,11 @@ class TestReviewRepoHandler(_RepoHandlerBase):
         }
         with self._patch_prs([_PR_A, _PR_B]), self._patch_index(index), \
                 self._patch_driver():
+            before = set(self.mod._TASKS)
             resp = await self.mod._handle_review_repo(_Req(
                 method="POST",
                 body={"repo": "https://github.com/acme/repo", "force": True}))
-            await asyncio.sleep(0)
+            await self._drain(before)
         payload = _body(resp)
         self.assertEqual(payload["skipped"], 0)
         self.assertEqual(len(payload["changes"]), 2)
@@ -639,9 +671,8 @@ class TestReviewSectionIO(_SageRoutesBase):
 
     def test_write_seeds_the_layout_when_config_is_missing(self):
         self._cfg_path().unlink()
-        with unittest.mock.patch.object(self.mod, "_KNOWN_MODELS", ["opus-4.8"]):
-            review = self.mod._write_review_section({"model": "opus-4.8"})
-        self.assertEqual(review["model"], "opus-4.8")
+        review = self.mod._write_review_section({"model": "example-model-1"})
+        self.assertEqual(review["model"], "example-model-1")
         self.assertTrue(self._cfg_path().is_file())
 
     def _save_with_bom(self, cfg: dict) -> None:
@@ -698,10 +729,12 @@ class TestReviewSectionIO(_SageRoutesBase):
         review = self.mod._write_review_section({"model": None})
         self.assertIsNone(review["model"])
 
-    def test_unknown_model_is_rejected(self):
-        with unittest.mock.patch.object(self.mod, "_KNOWN_MODELS", ["opus-4.8"]):
-            with self.assertRaises(ValueError):
-                self.mod._write_review_section({"model": "sneaky[1m]"})
+    def test_a_model_id_of_the_wrong_shape_is_rejected(self):
+        for bad in ("sneaky model", "evil;rm -rf"):
+            with self.subTest(model=bad), self.assertRaises(ValueError):
+                self.mod._write_review_section({"model": bad})
+        # Nothing was persisted by the refused writes.
+        self.assertIsNone(self.mod._load_review_section()["model"])
 
     def test_unknown_effort_falls_back_to_inherit(self):
         self.assertEqual(
@@ -744,25 +777,109 @@ class TestReviewSectionIO(_SageRoutesBase):
 
 
 class TestValidModel(_SageRoutesBase):
-    def test_rejects_empty_overlong_and_unsafe_tokens(self):
-        for bad in ("", "x" * 65, "opus[1m]", "opus 4.8", "opus/4.8"):
+    """A model id is held to the dashboard picker's own id shape before it is stored."""
+
+    def test_the_gateways_own_shape_check_decides(self):
+        for good in ("auto", "example.model-1:v2", "provider/model@2026[1m]"):
+            with self.subTest(model=good):
+                self.assertTrue(self.mod._valid_model(good))
+        for bad in ("", "x" * 256, "opus 4.8", "-leading", "semi;colon", "new\nline", 7):
             with self.subTest(model=bad):
                 self.assertFalse(self.mod._valid_model(bad))
 
-    def test_registry_membership_is_required_when_known(self):
-        with unittest.mock.patch.object(self.mod, "_KNOWN_MODELS", ["opus-4.8"]):
-            self.assertTrue(self.mod._valid_model("opus-4.8"))
-            self.assertFalse(self.mod._valid_model("sonnet-9"))
-            self.assertEqual(self.mod._known_models(), ["opus-4.8"])
+    def test_the_check_is_the_backend_sdks(self):
+        asked: list[str] = []
 
-    def test_any_safe_token_passes_when_the_registry_is_unavailable(self):
-        with unittest.mock.patch.object(self.mod, "_KNOWN_MODELS", []):
+        def picker(value):
+            asked.append(value)
+            return value == "only-this-one"
+
+        def sdk(name):
+            return picker if name == "is_model_picker_id" else None
+
+        with unittest.mock.patch.object(self.mod._lib_host, "sdk", side_effect=sdk):
+            self.assertTrue(self.mod._valid_model("only-this-one"))
+            self.assertFalse(self.mod._valid_model("auto"))
+        self.assertEqual(asked, ["only-this-one", "auto"])
+
+    def test_without_the_sdk_a_narrower_safe_token_rule_applies(self):
+        with unittest.mock.patch.object(self.mod._lib_host, "sdk", return_value=None):
             self.assertTrue(self.mod._valid_model("some.model_id-1"))
+            self.assertTrue(self.mod._valid_model("provider/model:v2[1m]"))
+            for bad in ("", "a b", "x" * 129, "semi;colon", "at@sign"):
+                with self.subTest(model=bad):
+                    self.assertFalse(self.mod._valid_model(bad))
+
+
+class TestHostModels(_SageRoutesBase):
+    """The settings page offers the dashboard's own list, ``ctx.model_list(request)``."""
+
+    def _serve(self, response=None, *, error: Exception | None = None) -> list:
+        """Give the bound context a ``model_list`` answering *response* (or raising)."""
+        asked: list = []
+
+        async def model_list(request):
+            asked.append(request)
+            if error is not None:
+                raise error
+            return response
+
+        lib_host.bound().model_list = model_list
+        return asked
+
+    async def test_a_200_answer_yields_its_model_ids(self):
+        asked = self._serve(web.json_response([
+            {"model_id": "auto", "name": "Auto"},
+            {"model_id": "example-model-1", "name": "Example"},
+            {"model_id": "example-model-1", "name": "Listed twice"},
+            {"name": "a row with no id"},
+            {"model_id": "not a model id"},
+        ]))
+        request = _Req()
+        self.assertEqual(await self.mod._host_models(request),
+                         ["auto", "example-model-1"])
+        # The gateway's handler is handed the route's own request, unchanged.
+        self.assertEqual(len(asked), 1)
+        self.assertIs(asked[0], request)
+
+    async def test_a_503_answer_yields_no_models(self):
+        self._serve(web.json_response(
+            {"code": "harness_unavailable", "error": "signed out"}, status=503))
+        self.assertEqual(await self.mod._host_models(_Req()), [])
+
+    async def test_a_seam_that_raises_yields_no_models(self):
+        self._serve(error=RuntimeError("cold harness"))
+        self.assertEqual(await self.mod._host_models(_Req()), [])
+
+    async def test_a_missing_seam_yields_no_models(self):
+        async def model_list(request):
+            raise AssertionError("a context below the seam's level is never asked")
+
+        level = lib_host.REQUIRED_SDK_LEVEL
+        for ctx in (
+            SimpleNamespace(sdk_level=level),                           # no seam at all
+            SimpleNamespace(sdk_level=level - 1, model_list=model_list),  # too old
+            None,                                                       # nothing bound
+        ):
+            with self.subTest(ctx=ctx):
+                lib_host.unbind()
+                if ctx is not None:
+                    lib_host.bind(ctx)
+                self.assertEqual(await self.mod._host_models(_Req()), [])
 
 
 # ── review settings: the HTTP handler ──
 
 class TestSettingsHandler(_SageRoutesBase):
+    def setUp(self):
+        super().setUp()
+
+        # The dashboard's own list, as `ctx.model_list(request)` answers it.
+        async def model_list(request):
+            return web.json_response([{"model_id": "auto"}, {"model_id": "example-model-1"}])
+
+        lib_host.bound().model_list = model_list
+
     def _patch_audit(self):
         return unittest.mock.patch.object(self.mod, "sel")
 
@@ -770,6 +887,7 @@ class TestSettingsHandler(_SageRoutesBase):
         resp = await self.mod._handle_settings(_Req(method="GET"))
         self.assertEqual(resp.status, 200)
         payload = _body(resp)
+        self.assertEqual(payload["models"], ["auto", "example-model-1"])
         self.assertIn("settings", payload)
         self.assertIn("reviewer", payload)
         self.assertEqual(payload["namespaces"], ["default"])
@@ -792,21 +910,20 @@ class TestSettingsHandler(_SageRoutesBase):
         self.assertIsNone(_body(resp)["reviewer"])
 
     async def test_put_persists_the_patch_and_audits_success(self):
-        with self._patch_audit() as sel, \
-                unittest.mock.patch.object(self.mod, "_KNOWN_MODELS", ["opus-4.8"]):
+        with self._patch_audit() as sel:
             resp = await self.mod._handle_settings(_Req(
                 method="PUT",
-                body={"model": "opus-4.8", "effort": "high", "max_concurrent": 4}))
+                body={"model": "example-model-1", "effort": "high", "max_concurrent": 4}))
         self.assertEqual(resp.status, 200)
         payload = _body(resp)
         self.assertTrue(payload["ok"])
-        self.assertEqual(payload["settings"]["model"], "opus-4.8")
+        self.assertEqual(payload["settings"]["model"], "example-model-1")
         self.assertEqual(payload["settings"]["effort"], "high")
         self.assertEqual(payload["settings"]["max_concurrent"], 4)
         outcome = sel.return_value.log_api_access.call_args.kwargs["outcome"]
         self.assertEqual(outcome, "success")
         on_disk = json.loads(self._cfg_path().read_text(encoding="utf-8"))
-        self.assertEqual(on_disk["review"]["model"], "opus-4.8")
+        self.assertEqual(on_disk["review"]["model"], "example-model-1")
 
     async def test_put_with_unreadable_body_is_an_empty_patch(self):
         with self._patch_audit():
@@ -820,10 +937,9 @@ class TestSettingsHandler(_SageRoutesBase):
         self.assertEqual(resp.status, 200)
 
     async def test_put_rejects_an_invalid_model_and_audits_the_denial(self):
-        with self._patch_audit() as sel, \
-                unittest.mock.patch.object(self.mod, "_KNOWN_MODELS", ["opus-4.8"]):
+        with self._patch_audit() as sel:
             resp = await self.mod._handle_settings(
-                _Req(method="PUT", body={"model": "evil[1m]"}))
+                _Req(method="PUT", body={"model": "evil model;rm"}))
         self.assertEqual(resp.status, 400)
         payload = _body(resp)
         self.assertEqual(payload["code"], "invalid_request")
@@ -1027,25 +1143,22 @@ class TestLearningsHandler(_SageRoutesBase):
 class TestPostCommentsBg(_SageRoutesBase):
     def setUp(self):
         super().setUp()
-        self.pool = _FakePool()
+        self.pushes = _Pushes()
 
     def _stack(self, post_results, *, pending=0):
-        """Stub the worker pool, the poster, and the two on-disk side effects."""
+        """Stub the poster, the notification push, and the two on-disk side effects."""
         calls: list[dict] = []
 
-        def _post(cid, link, *, dispatch=None, run_id="", keys=None):
-            calls.append({"cid": cid, "link": link, "keys": keys,
-                          "dispatch": dispatch, "run_id": run_id})
+        # Exactly the arguments the route passes: the poster is the app's own code,
+        # so no dispatch or pool reaches `post_recorded`.
+        def _post(cid, link, *, run_id, keys):
+            calls.append({"cid": cid, "link": link, "keys": keys, "run_id": run_id})
             return dict(post_results.get(cid) or {"post_ok": True, "posted_keys": []})
 
         stack = contextlib.ExitStack()
         stack.enter_context(unittest.mock.patch.object(
-            self.mod.review_pool, "get_pool", return_value=self.pool))
-        stack.enter_context(unittest.mock.patch.object(
-            self.mod.review_pool, "make_sync_dispatch",
-            return_value="DISPATCH-SENTINEL"))
-        stack.enter_context(unittest.mock.patch.object(
             self.mod.review_driver, "post_recorded", side_effect=_post))
+        stack.enter_context(self._patch_push(self.pushes))
         stack.enter_context(unittest.mock.patch.object(
             self.mod, "_pending_comment_count", return_value=pending))
         stack.enter_context(unittest.mock.patch.object(
@@ -1078,15 +1191,18 @@ class TestPostCommentsBg(_SageRoutesBase):
         stack, calls = self._stack(results_by_cid)
         with stack:
             await self.mod._post_comments_bg("P1", run)
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[0]["dispatch"], "DISPATCH-SENTINEL")
+        self.assertEqual([c["cid"] for c in calls], ["GH-acme-repo-1", "GH-acme-repo-2"])
+        self.assertEqual({c["run_id"] for c in calls}, {"P1"})
         self.assertFalse(run["posting"])
         self.assertEqual(run["posted_comments"], 3)
         self.assertIsNone(run["post_error"])
         self.assertIsNotNone(run["posted_at"])
         self.assertEqual(run["posted_keys"]["GH-acme-repo-1"], ["k1", "k2"])
         self.assertEqual(run["posted_review_ids"]["GH-acme-repo-2"], "rev-2")
-        self.assertEqual((self.pool.began, self.pool.ended), (1, 1))
+        headline = self.mod._run_headline(run)
+        self.assertEqual(self.pushes.calls, [
+            ("Review comments posted", f"{headline} — 3 comments on the pull request"),
+        ])
 
     async def test_a_single_change_selection_leaves_the_others_alone(self):
         run = self._run()
@@ -1143,16 +1259,20 @@ class TestPostCommentsBg(_SageRoutesBase):
         self.assertIn("post failed", run["post_error"])
         self.assertEqual(self.mod._INFLIGHT, {})
         self.assertEqual(self.mod._STAGE_OWNER, {})
+        ((title, body),) = self.pushes.calls
+        self.assertEqual(title, "Posting review comments failed")
+        self.assertIn("gh 403", body)
 
-    async def test_pool_failure_is_recorded_on_the_run(self):
+    async def test_a_poster_that_raises_is_recorded_on_the_run(self):
         run = self._run()
         self.mod._INFLIGHT["github.com/acme/repo#1"] = "P1"
         with unittest.mock.patch.object(
-                self.mod.review_pool, "get_pool",
-                side_effect=RuntimeError("no runtime")):
+                self.mod.review_driver, "post_recorded",
+                side_effect=RuntimeError("the record could not be read")), \
+                self._patch_push(self.pushes):
             await self.mod._post_comments_bg("P1", run)
         self.assertFalse(run["posting"])
-        self.assertEqual(run["post_error"], "no runtime")
+        self.assertEqual(run["post_error"], "the record could not be read")
         self.assertEqual(self.mod._INFLIGHT, {})
 
     async def test_delivery_evidence_is_written_back_onto_the_records(self):
@@ -1166,6 +1286,178 @@ class TestPostCommentsBg(_SageRoutesBase):
             await self.mod._post_comments_bg("P1", run)
         rec = run["summary"]["per_change"][0]
         self.assertEqual(rec.get("posted_keys"), ["k1"])
+
+
+#: One hunk from new line 1 with no removed lines, so new line N is diff position N.
+_PATCH = "@@ -1,5 +1,6 @@\n a\n b\n c\n+widened\n e\n f"
+_REVISION = "a" * 40
+
+
+def _reviewed_record(cid: str) -> dict:
+    """A recorded review with one red and two yellow findings anchored in f.py."""
+    finding = {"dimension": "correctness", "file": "f.py", "snippet": "x",
+               "observation": "o", "consequence": "c", "suggestion": "s"}
+    return {
+        "schema": "code-review-sage-result", "version": 1, "change_id": cid,
+        "platform": "github", "repo_identity": "github.com/acme/repo",
+        "revision": _REVISION,
+        "phase1": {"gate_verdict": "CONCERNS", "design_risk": "medium",
+                   "criticality": "medium", "design_headline": "h"},
+        "blast_radius": {"rating": "MEDIUM", "signals": {}},
+        "counts": {"red": 1, "yellow": 2},
+        "findings": [{**finding, "severity": "red", "line": 3},
+                     {**finding, "severity": "yellow", "line": 4},
+                     {**finding, "severity": "yellow", "line": 5}],
+        "deep_reviewed": True, "title": "t", "ship_summary": "fix the red one",
+        "files_covered": ["f.py"], "coverage_complete": True,
+    }
+
+
+class TestPublishPostsThroughTheGatewayGh(_SageRoutesBase):
+    """The publish route end to end: the poster is the app's own code on ``ctx.github_cli``.
+
+    ``POST .../runs/{run_id}/post`` schedules the poster, which reads the pull
+    request's reviews, deletes only this app's stale PENDING draft, creates ONE
+    pending review from the record's payload on stdin, and then reads it back: a
+    delivery counts only once the read-back finds that exact draft.
+    """
+
+    LINK = "https://github.com/acme/repo/pull/1"
+
+    def _github(self, *, create: GhResult | None = None) -> FakeGithubCli:
+        """Bind ``ctx.github_cli`` answering as GitHub would for this pull request.
+
+        It keeps the pull request's reviews: a POST adds the created draft and a
+        DELETE removes one, so the read-back sees what the poster left.
+        """
+        marker = self.mod.pipeline.DRAFT_MARKER
+        reviews = [
+            {"id": 10, "state": "COMMENTED", "body": f"an earlier review _{marker}_",
+             "commit_id": "b" * 40},
+            {"id": 11, "state": "PENDING", "body": f"a stale draft _{marker}_",
+             "commit_id": "b" * 40},
+            {"id": 12, "state": "PENDING", "body": "a person's own notes",
+             "commit_id": _REVISION},
+        ]
+        created: dict = {}
+
+        def answer(args, input_text):
+            method = args[args.index("--method") + 1] if "--method" in args else "GET"
+            path = next(a for a in args if a.startswith("repos/"))
+            if method == "DELETE":
+                rid = int(path.rsplit("/", 1)[1])
+                reviews[:] = [r for r in reviews if r["id"] != rid]
+                return GhResult()
+            if method == "POST":
+                if create is not None:
+                    return create
+                created.update(json.loads(input_text))
+                reviews.append({"id": 77, "state": "PENDING", "body": created["body"],
+                                "commit_id": created["commit_id"]})
+                return json.dumps({"id": 77, "state": "PENDING"})
+            if path.endswith("/reviews"):
+                return "\n".join(json.dumps(r) for r in reviews)
+            if path.endswith("/reviews/77/comments"):
+                # A PENDING review's comments carry no resolved line, only a position.
+                return "\n".join(
+                    json.dumps({"path": c["path"], "line": None, "original_line": None,
+                                "position": c["line"], "body": c["body"]})
+                    for c in created.get("comments") or [])
+            if path.endswith("/files"):
+                return json.dumps({"filename": "f.py", "patch": _PATCH})
+            if path.endswith("/pulls/1"):
+                return json.dumps({"head": {"sha": _REVISION}, "base": {"sha": "c" * 40}})
+            raise AssertionError(f"unexpected gh call: {args}")
+
+        gh = FakeGithubCli(answer)
+        lib_host.bind(make_ctx(Path(self.tmp), github_cli=gh))
+        return gh
+
+    def _run(self) -> dict:
+        cid = self.mod.review_driver.change_id_for(self.LINK)
+        results.write_result(_reviewed_record(cid), None, "pub1")
+        run = {"run_id": "pub1", "status": "done", "changes": [self.LINK],
+               "change_ids": [cid], "started_at": "2026-01-01T00:00:00Z",
+               "finished_at": "2026-01-01T00:05:00Z"}
+        self.mod._RUNS = [run]
+        return run
+
+    async def _publish(self) -> web.Response:
+        before = set(self.mod._TASKS)
+        resp = await self.mod._handle_run_post(_Req(run_id="pub1", method="POST", body={}))
+        await self._drain(before)
+        return resp
+
+    async def test_the_draft_is_replaced_posted_on_stdin_and_read_back(self):
+        gh = self._github()
+        run = self._run()
+        cid = run["change_ids"][0]
+        pushes = _Pushes()
+
+        with self._patch_push(pushes):
+            resp = await self._publish()
+
+        self.assertEqual(resp.status, 200, _body(resp))
+        self.assertEqual(_body(resp)["pending"], 4)
+        # Every argv matched one of the manifest's declared commands.
+        self.assertTrue(all(c["command"] for c in gh.calls), gh.calls)
+        commands = [c["command"] for c in gh.calls]
+        # 1. the pull request's reviews are read first ...
+        self.assertEqual(commands[0], "GET repos/{owner}/{repo}/pulls/{number}/reviews")
+        # 2. ... only this app's stale PENDING draft is deleted, then ONE review created.
+        writes = [c for c in gh.calls if "--method" in c["args"]]
+        self.assertEqual([w["command"] for w in writes], [
+            "DELETE repos/{owner}/{repo}/pulls/{number}/reviews/{id}",
+            "POST repos/{owner}/{repo}/pulls/{number}/reviews",
+        ])
+        self.assertEqual(writes[0]["args"][-1], "repos/acme/repo/pulls/1/reviews/11")
+        self.assertEqual({w["pin_host"] for w in writes}, {"github.com"})
+        # 3. the payload goes on stdin, exactly as the record holds it, never submitted.
+        sent = json.loads(writes[1]["input_text"])
+        rec = results.read_result(cid, None, "pub1") or {}
+        self.assertEqual(sent, rec["github_review_payload"])
+        self.assertNotIn("event", sent)
+        self.assertEqual(sent["commit_id"], _REVISION)
+        # 4. then the read-back: reads only, ending on the new draft's own comments.
+        after_post = commands[commands.index(writes[1]["command"]) + 1:]
+        self.assertTrue(after_post)
+        self.assertTrue(all(c.startswith("GET ") for c in after_post), after_post)
+        self.assertEqual(after_post[0], "GET repos/{owner}/{repo}/pulls/{number}/reviews")
+        self.assertIn(["api", "repos/acme/repo/pulls/1/reviews/77/comments",
+                       "--hostname", "github.com", "--paginate", "--jq", ".[]"],
+                      [c["args"] for c in gh.calls])
+
+        # The confirmed delivery is on the run and on the record.
+        self.assertFalse(run["posting"])
+        self.assertIsNone(run["post_error"])
+        self.assertIsNotNone(run["posted_at"])
+        self.assertEqual(run["posted_keys"][cid],
+                         ["design", "finding:0", "finding:1", "finding:2"])
+        self.assertEqual(run["posted_review_ids"][cid], "77")
+        self.assertEqual(rec.get("posted_review_id"), "77")
+        self.assertEqual(pushes.calls, [(
+            "Review comments posted",
+            f"{self.mod._run_headline(run)} — 4 comments on the pull request",
+        )])
+
+    async def test_a_failed_create_marks_nothing_delivered(self):
+        gh = self._github(create=GhResult(returncode=1, stderr="HTTP 422: Unprocessable Entity"))
+        run = self._run()
+        cid = run["change_ids"][0]
+        pushes = _Pushes()
+
+        with self._patch_push(pushes):
+            resp = await self._publish()
+
+        self.assertEqual(resp.status, 200, _body(resp))
+        # Nothing was created, so nothing was read back.
+        self.assertNotIn("GET repos/{owner}/{repo}/pulls/{number}/reviews/{id}/comments",
+                         [c["command"] for c in gh.calls])
+        self.assertIn("creating the draft review", run["post_error"])
+        self.assertIsNone(run["posted_at"])
+        self.assertNotIn(cid, run.get("posted_keys") or {})
+        self.assertFalse((results.read_result(cid, None, "pub1") or {}).get("posted_keys"))
+        self.assertEqual(pushes.calls[0][0], "Posting review comments failed")
 
 
 # ── remaining request-guard branches on the neighbouring handlers ──
@@ -1193,11 +1485,12 @@ class TestReviewKickoffGuards(_SageRoutesBase):
 
     async def test_non_list_changes_falls_through_to_the_pasted_links(self):
         with self._patch_driver():
+            before = set(self.mod._TASKS)
             resp = await self.mod._handle_review(_Req(
                 method="POST",
                 body={"changes": "not a list",
                       "links": "https://github.com/acme/repo/pull/5"}))
-            await asyncio.sleep(0)
+            await self._drain(before)
         self.assertEqual(resp.status, 200)
         payload = _body(resp)
         self.assertEqual(payload["changes"], ["https://github.com/acme/repo/pull/5"])
@@ -1205,9 +1498,10 @@ class TestReviewKickoffGuards(_SageRoutesBase):
 
     async def test_the_input_alias_is_accepted_for_pasted_links(self):
         with self._patch_driver():
+            before = set(self.mod._TASKS)
             resp = await self.mod._handle_review(_Req(
                 method="POST", body={"input": "https://github.com/acme/repo/pull/6"}))
-            await asyncio.sleep(0)
+            await self._drain(before)
         self.assertEqual(_body(resp)["changes"],
                          ["https://github.com/acme/repo/pull/6"])
 
@@ -1292,8 +1586,9 @@ class TestConsolidateGuards(_SageRoutesBase):
                 self.mod.learning, "candidate_count", return_value=3), \
                 unittest.mock.patch.object(
                     self.mod, "_consolidate_bg", side_effect=_noop):
+            before = set(self.mod._TASKS)
             resp = await self.mod._handle_consolidate(_Req(method="POST", body={}))
-            await asyncio.sleep(0)
+            await self._drain(before)
         payload = _body(resp)
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["staged"], 3)
@@ -1304,11 +1599,10 @@ class TestConsolidateGuards(_SageRoutesBase):
 # ── route registration ──
 
 class TestRegisterRoutes(_SageRoutesBase):
-    def test_registers_every_endpoint_and_caches_the_dashboard_state(self):
+    def test_registers_every_endpoint_and_binds_the_context(self):
         app = web.Application()
-        notifier = _Notifier()
-        app["state"] = notifier
-        mount(app, self.mod)
+        ctx = make_ctx(Path(self.tmp))
+        mount(app, self.mod, ctx)
         paths = {
             getattr(res, "canonical", "")
             for res in app.router.resources()
@@ -1319,20 +1613,17 @@ class TestRegisterRoutes(_SageRoutesBase):
             "/api/apps/code-review-sage/repo-prs",
             "/api/apps/code-review-sage/runs",
             "/api/apps/code-review-sage/runs/{run_id}",
+            "/api/apps/code-review-sage/runs/{run_id}/post",
             "/api/apps/code-review-sage/settings",
             "/api/apps/code-review-sage/namespaces",
             "/api/apps/code-review-sage/learnings",
             "/api/apps/code-review-sage/learnings/consolidate",
         ):
             self.assertIn(expected, paths)
-        self.assertIs(self.mod._APP_STATE["state"], notifier)
+        # The context the registry hands over is the one the driver's threads reach.
+        self.assertIs(lib_host.bound(), ctx)
         self.assertTrue(app.on_startup)
         self.assertTrue(app.on_cleanup)
-
-    def test_a_bare_app_without_state_still_registers(self):
-        app = web.Application()
-        mount(app, self.mod)
-        self.assertNotIn("state", self.mod._APP_STATE)
 
     async def test_startup_hook_reaps_orphan_run_dirs_off_the_loop(self):
         ctx = mount(web.Application(), self.mod)
@@ -1360,7 +1651,8 @@ class TestRegisterRoutes(_SageRoutesBase):
         await self.mod.on_startup(ctx)  # a re-run replaces, never stacks, the sweeper
         second = self.mod._SWEEPER["task"]
         self.assertIsNot(first, second)
-        await asyncio.sleep(0)
+        # The replaced sweeper was cancelled; wait for it to finish (bounded).
+        await asyncio.wait({first}, timeout=5)
         self.assertTrue(first.cancelled())
         await self.mod.on_shutdown(ctx)
         self.assertTrue(second.done())

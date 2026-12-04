@@ -285,6 +285,15 @@ export function failureReason(run: {
   // acp/runtime_reader_loop.py) and reaches this function through the pool's spawn error. A
   // bare /kiro-cli/ branch would replace that message — which already carries
   // the exact repair command — with "install kiro-cli", losing the fix.
+  // The gateway refused the review because of the engine it would run on. The
+  // backend words both cases (`review_pool.KIRO_CLI_UNSUPPORTED_MESSAGE` and
+  // `ENGINE_UNSUPPORTED_MESSAGE`); each names its own remedy.
+  if (/cannot review on kiro cli/.test(lower)) {
+    return { text: i18nT('apps.codeReviewSage.lib.format.cause_engine_kiro_cli'), raw }
+  }
+  if (/cannot review on this engine yet/.test(lower)) {
+    return { text: i18nT('apps.codeReviewSage.lib.format.cause_engine_unsupported'), raw }
+  }
   if (/no kiro-cli executable/.test(lower)) {
     return { text: i18nT('apps.codeReviewSage.lib.format.cause_no_agent_cli'), raw }
   }
@@ -339,6 +348,7 @@ export function failureReason(run: {
   // today and still does, which is the correct rendering for a message that IS
   // the information.
   const byToken: Record<string, string> = {
+    review_engine_unsupported: 'apps.codeReviewSage.lib.format.cause_engine_unsupported',
     runtime_unavailable: 'apps.codeReviewSage.lib.format.cause_runtime_unavailable',
     no_review_recorded: 'apps.codeReviewSage.lib.format.cause_no_record',
     review_record_incomplete: 'apps.codeReviewSage.lib.format.cause_record_incomplete',

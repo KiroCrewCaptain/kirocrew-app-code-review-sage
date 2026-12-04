@@ -4,13 +4,13 @@
 # needs only the stdlib and aiohttp, which the gateway already provides, and the
 # gateway itself.
 #
-# Kiro Crew is a TEST dependency here, pinned to one commit of its public source:
-# a review drives the host's ACP runtime, its tool-permission floor, its security
-# event log and its GitHub runner, and the suite exercises those real
-# collaborators the way the built-in's suite did. The app's code still imports
-# none of it at module level (tests/test_no_host_imports.py); it reaches the host
-# only through sage_lib/_host.py and backend/_host.py, by name, at call time.
+# Kiro Crew is a TEST dependency here, pinned to one commit of its public source
+# (App Kit level 44 or later): the suite builds the host's own AppContext, its
+# owner gate and audit sink, its backend SDK file guards and redaction, and holds
+# every gh argv to the gateway's own command catalog. The app's code imports none
+# of it at module level (tests/test_no_host_imports.py); it reaches the host only
+# through the context it is handed and sage_lib/_host.py's backend SDK lookups.
 aiohttp==3.14.3
 pytest==9.0.3
 pytest-asyncio==0.21.2
-kirocrew @ https://github.com/kirodotdev/KiroCrew/archive/1dfee9ace20621780e0a26e3a8dde910bcec2549.tar.gz
+kirocrew @ https://github.com/kirodotdev/KiroCrew/archive/331d2fdc8edbc8877358e3a0c52fdda1ef7ac2bf.tar.gz

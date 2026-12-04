@@ -1,86 +1,43 @@
 #!/usr/bin/env python3
-"""Follow-up sessions — ask the reviewer about its findings later, from disk.
+"""Follow-up sessions: ask the reviewer about its findings later, in the person's chat.
 
 A review's reasoning lives in its session context, not in its report. The report
 carries the *conclusions* (observation / consequence / suggestion); "why did you
 decide that?" is answerable only by the session that decided it.
 
-So the reviewer's session is not kept RESIDENT — it is kept RESUMABLE:
+So the reviewer's session is not kept RESIDENT, it is kept RESUMABLE, by the
+gateway and only as this app's own turn (App Kit level 40):
 
-  * ``ReviewPool.send(..., keep_session_key=...)`` sets ``keep_transcript`` on the
-    handle before tearing it down, so ``destroy()`` still terminates the session
-    on kiro-cli (RSS is reclaimed immediately, as for any other review) but skips
-    the transcript unlink.
-  * This module records a small DESCRIPTOR beside the run naming that transcript.
-  * Asking a follow-up creates an ordinary dashboard chat slot whose session id is
-    the review's, so the dashboard's own resume path issues ``session/load``
-    against that transcript and the whole reviewer context comes back.
+  * ``ReviewPool.send(..., keep_session_key=...)`` runs the review with
+    ``keep_transcript=True``. When the turn answered, the gateway keeps its
+    transcript and records it as this app's own pooled turn, and answers the
+    record's id (``PooledTurn.resume``). Only a session the engine keeps where a
+    later resume loads it gets one; on any other engine there is no id, and no
+    follow-up is offered for that review.
+  * This module keeps that id beside the run (:func:`write_resume`). It is an
+    opaque pointer: the gateway checks the record again on every use, so a value
+    that is not one of this app's own records resumes nothing.
+  * Asking a follow-up readies the person's chat through ``ctx.chat_launch.prepare``
+    (the key, the declared folder, and the record), and the page's ``createChat``
+    carries the id, which the gateway seeds as the new chat's resume, once.
 
-Asking is the rare case — most reports are read without questions — so nothing is
-held hot on the chance that it happens. A follow-up pays a cold ``session/load``
-instead, and from the first turn on it is an ordinary session: it persists across
-restarts, appears in the sidebar, and its tool use runs through the dashboard's
-own approval pipeline rather than an app-local gate.
+Asking is the rare case (most reports are read without questions), so nothing is
+held hot on the chance that it happens. A follow-up pays a cold resume instead, and
+from the first turn on it is an ordinary session in the person's chat.
 
-Two failure modes are made loud rather than silent, both in the same direction —
-a resumed session that did NOT restore the review is worse than no session at
-all, because it answers confidently with no idea what was reviewed:
-
-  * The transcript must still be on disk. ``resumable`` says so before a slot is
-    offered, and the run's descriptor is useless without it.
-  * The resume must actually land. A slot created for a follow-up carries no
-    Kiro Crew conversation log, so the dashboard's fallback (history replay) has
-    nothing to replay.
-
-Nothing here ever deletes a kiro-cli transcript. The only session id available is
-the one in the descriptor, and the reviewer has shell plus a predictable path to
-that file, so an id read back from it proves the FORM of a session id and never
-which session Sage recorded -- deleting on that authority would let a
-prompt-injected review name any session on the machine and have this app remove
-it. Retiring an offer therefore removes only the descriptor; reclaiming the
-transcript is the platform's own user-controlled session cleanup.
+Nothing here reads or deletes a transcript: the gateway owns them, and its record of
+one expires after 14 days.
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import logging
-import os
 import re
 import time
 from pathlib import Path
-from typing import Any
 
-from . import _host
-
-PROVIDER_LABEL_DEFAULT = _host.attr("kiro_crew.acp.types", "PROVIDER_LABEL_DEFAULT") or "acp"
-
-is_link_or_junction = _host.attr("kiro_crew.platform_compat", "is_link_or_junction")
-if is_link_or_junction is None:  # pragma: no cover - a host without the helper
-    def is_link_or_junction(path: "str | os.PathLike[Any]") -> bool:
-        """Symlink-only fallback when the platform module is unreachable.
-
-        The signature must match the real routine exactly: mypy requires every
-        conditional variant of a name to agree.
-
-        Deliberately NOT a local reparse-point probe: the shim table routes this
-        question through ``platform_compat`` so one implementation is audited.
-        Answering only for the case this can see leaves the caller no weaker than
-        it was, and the packaged app always has the real helper.
-        """
-        return Path(path).is_symlink()
-
-kiro_sessions_dir = _host.attr("kiro_crew.config.paths", "kiro_sessions_dir")
-if kiro_sessions_dir is None:  # pragma: no cover - a host without the resolver
-    # No fallback path. Guessing where kiro-cli keeps transcripts is how an
-    # instance ends up writing them to one place and reading them from another,
-    # so without the platform's resolver this module simply cannot locate one.
-    pass
-
-# Module scope, per the repo's top-level-imports rule. No cycle: `store` and
-# `results` do not import this module, and `review_pool` (which does) imports it
-# lazily inside its own functions where needed.
-from . import results, store  # noqa: E402
+from . import results, store
 
 logger = logging.getLogger(__name__)
 
@@ -91,21 +48,20 @@ ERR_LINKED_DIR = "chat_transcript_dir_unsafe"
 #: The run this follow-up belongs to does not exist.
 ERR_RUN_GONE = "chat_run_deleted"
 
-#: No descriptor was recorded for this review (it predates the feature, or its
-#: review turn ended abnormally and was never kept).
+#: No resume was recorded for this review (it predates the gateway's own record,
+#: its engine keeps no transcript, or its turn ended abnormally).
 ERR_NO_DESCRIPTOR = "followup_not_recorded"
 
 #: A review whose run has not finished. Its findings are still moving, and a
 #: second coverage pass may retire the descriptor the panel is looking at.
 ERR_RUN_LIVE = "followup_run_live"
 
-#: The descriptor is there but the transcript it names is gone, so there is
-#: nothing to load and a slot would answer without the review.
+#: The pointer is there but the gateway's record of the transcript is gone or
+#: expired, so there is nothing to load and a chat would answer without the review.
 ERR_TRANSCRIPT_GONE = "followup_transcript_gone"
 
-#: How long a follow-up offer survives without the conversation behind it being
-#: touched. Retiring the offer is all this bound does -- the transcript itself is
-#: the platform's to reclaim, so a stale descriptor cannot strand disk.
+#: How long a follow-up offer survives: the gateway keeps its record of a kept
+#: transcript 14 days, so an older pointer names nothing it could resume.
 OFFER_MAX_IDLE_SECS = 14 * 24 * 3600.0
 
 #: Slot title cap. The sidebar truncates anyway; this bounds what is persisted.
@@ -114,10 +70,9 @@ TITLE_MAX = 120
 #: The folder every follow-up session is filed under.
 FOLDER_NAME = "Sage Review"
 
-#: kiro-cli session ids are opaque, and one lands in a filename. Anything outside
-#: this shape is refused rather than sanitized: a "cleaned" id would name a
-#: DIFFERENT session's transcript.
-_SID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+#: The gateway's resume record ids are opaque and bounded. Anything outside this
+#: shape is refused rather than sanitized.
+_RESUME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 
 
 def chat_key(run_id: str, change_id: str) -> str:
@@ -162,11 +117,10 @@ def slot_title(change_id: str, change_title: str = "") -> str:
 def followup_dir(run_id: str, root: "Path | None" = None) -> "Path":
     """The run's ``chat/`` directory, refusing ANY linked ancestor.
 
-    Guarding the descriptor FILE against symlinks is not enough: the reviewer has
-    shell and these paths are predictable, so it can plant a link at ``chat``, or
-    at the RUN directory holding it. ``mkdir(exist_ok=True)`` followed by
-    ``mkstemp(dir=...)`` would then create and replace a file outside the app's
-    data tree entirely.
+    Guarding the pointer FILE against symlinks is not enough: these paths are
+    predictable, so a link planted at ``chat``, or at the RUN directory holding it,
+    would have ``mkdir(exist_ok=True)`` followed by ``mkstemp(dir=...)`` create and
+    replace a file outside the app's data tree entirely.
 
     Containment is anchored at the RUNS ROOT, not at each component's own parent.
     Checking ``chat`` against ``run`` is vacuous when ``run`` is itself the link —
@@ -181,7 +135,7 @@ def followup_dir(run_id: str, root: "Path | None" = None) -> "Path":
     real path, which is what makes the resolved comparison meaningful rather than
     circular.
 
-    "Link" here means :func:`platform_compat.is_link_or_junction`, not
+    "Link" here means the gateway's ``is_link_or_junction`` (SDK level 7), not
     ``Path.is_symlink``. A Windows directory JUNCTION needs no privilege to
     create, answers False to ``is_symlink``, and is followed by ``resolve()``
     exactly like a symlink — so checking only for a symlink lets the plant
@@ -195,7 +149,7 @@ def followup_dir(run_id: str, root: "Path | None" = None) -> "Path":
     # The runs root is FIRST, and unresolved: a link here would otherwise carry
     # the anchor with it.
     for part in (runs, run, d):
-        if is_link_or_junction(part):
+        if store._is_link(part):
             raise FileNotFoundError(ERR_LINKED_DIR)
     try:
         anchor = runs.resolve()
@@ -213,13 +167,13 @@ def followup_dir(run_id: str, root: "Path | None" = None) -> "Path":
     return d
 
 
-def descriptor_path(run_id: str, change_id: str,
-                    root: "Path | None" = None) -> "Path":
-    """Where one review's resume descriptor lives.
+def resume_path(run_id: str, change_id: str,
+                root: "Path | None" = None) -> "Path":
+    """Where one review's resume pointer lives.
 
     ``change_id`` is routed through ``results.safe_change_id`` because it arrives
-    from a request and lands in a filename. The suffix keeps it out of the way of
-    the transcripts in the same directory.
+    from a request and lands in a filename. The suffix keeps it out of the way of the
+    legacy question histories in the same directory.
     """
     safe = results.safe_change_id(change_id)
     return followup_dir(run_id, root) / f"{safe}.resume.json"
@@ -229,98 +183,58 @@ def transcript_path(run_id: str, change_id: str,
                     root: "Path | None" = None) -> "Path":
     """Where a follow-up's own question history lived when the app stored it.
 
-    Read-only: history is now the chat session's, and these files are rendered so
-    a review discussed before that stays readable.
+    Read-only: history is the chat session's, and these files are rendered so a
+    review discussed before that stays readable.
     """
     safe = results.safe_change_id(change_id)
     return followup_dir(run_id, root) / f"{safe}.json"
 
 
-def session_file(sid: str) -> "Path | None":
-    """kiro-cli's transcript for *sid*, or None when the id is not usable.
+def write_resume(run_id: str, change_id: str, *, resume: str, agent: str = "",
+                 root: "Path | None" = None) -> bool:
+    """Keep the gateway's resume record id for this review. False when refused.
 
-    The id reaches here from a file the reviewer itself can write, so it is
-    validated against a shape AND confined to the sessions directory. A crafted id
-    would otherwise name a path outside it, which every caller then reads, deletes
-    or hands to ``session/load``.
+    *resume* is ``PooledTurn.resume``, the id of the gateway's own record of the
+    review turn's transcript. It is kept as given, bounded in shape, and the gateway
+    checks it again before any chat resumes it.
     """
-    if kiro_sessions_dir is None:  # pragma: no cover - standalone fallback
-        return None
-    if not _SID_RE.match(sid or ""):
-        return None
-    sessions = kiro_sessions_dir()
-    try:
-        base = sessions.resolve()
-        target = (sessions / f"{sid}.json").resolve()
-    except (OSError, ValueError):  # pragma: no cover - defensive
-        return None
-    if target.parent != base:
-        return None
-    return target
-
-
-def write_descriptor(run_id: str, change_id: str, *, sid: str, agent: str = "",
-                     cwd: str = "", provider: str = PROVIDER_LABEL_DEFAULT,
-                     root: "Path | None" = None) -> bool:
-    """Record what a follow-up needs to resume this review. False when refused.
-
-    ``provider`` and ``cwd`` are recorded, not inferred later: the dashboard
-    discards a session id whose stored provider disagrees with the one that would
-    resume it, and a resumed session needs the working directory the reviewer's
-    own relative paths were written against.
-    """
-    if session_file(sid) is None:
-        logger.warning("followup: refusing descriptor with unusable session id")
+    if not isinstance(resume, str) or not _RESUME_RE.match(resume):
+        logger.warning("followup: refusing a resume id of an unexpected shape")
         return False
     try:
-        path = descriptor_path(run_id, change_id, root)
+        path = resume_path(run_id, change_id, root)
     except FileNotFoundError:
-        logger.warning("followup: descriptor path is unsafe; not recording")
+        logger.warning("followup: resume path is unsafe; not recording")
         return False
-    # Do NOT create the run dir: a review whose run was deleted mid-flight must
-    # not resurrect the directory that deletion just removed.
+    # Do NOT create the run dir: a review whose run was deleted mid-flight must not
+    # resurrect the directory that deletion just removed.
     if not path.parent.parent.is_dir():
         return False
-    payload = {
-        "sid": sid,
-        "agent": agent,
-        "cwd": cwd,
-        "provider": provider or PROVIDER_LABEL_DEFAULT,
-        "created_at": time.time(),
-    }
+    payload = {"resume": resume, "agent": agent, "created_at": time.time()}
     try:
         # ``followup_dir`` has already refused a link at the runs root, the run
-        # directory or ``chat``, anchored at the runs root. It says nothing about
-        # the components ABOVE that root, and a link there redirects this mkdir
-        # just as effectively, so the shared guard covers that upper span. The two
-        # spans are disjoint, so this is not the local walk run twice.
+        # directory or ``chat``, anchored at the runs root; the shared guard covers
+        # the components above that root, and the write is staged and published
+        # through a descriptor for the parent (``store.atomic_write_locked``).
         store.mkdir_refusing_links(path.parent)
-        # A random O_EXCL temp renamed over the name, not a predictable
-        # `<name>.tmp`: the reviewer can pre-plant a symlink at a name it can
-        # guess, and writing through it would land this content on whatever it
-        # points at. Both the staging and the rename are anchored to a
-        # DESCRIPTOR for the parent rather than resolving its name three times,
-        # so a directory swapped mid-write cannot redirect either -- see
-        # ``store.atomic_write_locked``.
-        store.atomic_write_locked(
-            path, json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        )
+        store.atomic_write_locked(path, json.dumps(payload, ensure_ascii=False).encode("utf-8"))
     except Exception:
-        logger.warning("followup: could not record descriptor", exc_info=True)
+        logger.warning("followup: could not record the resume id", exc_info=True)
         return False
     return True
 
 
-def read_descriptor(run_id: str, change_id: str,
-                    root: "Path | None" = None) -> dict | None:
-    """The recorded descriptor, or None when there is none worth trusting.
+def read_resume(run_id: str, change_id: str,
+                root: "Path | None" = None) -> dict | None:
+    """The kept resume pointer, or None when there is none worth offering.
 
-    Read through the app's no-follow chokepoint and re-validated field by field:
-    the reviewer has shell and this path is predictable, so the file may be its
-    own writing rather than ours.
+    Read through the app's no-follow chokepoint and re-validated field by field. A
+    descriptor the built-in kept (a kiro-cli session id, no ``resume``) names no
+    record of the gateway's, so it reads as none: the gateway resumes only a turn it
+    recorded itself.
     """
     try:
-        path = descriptor_path(run_id, change_id, root)
+        path = resume_path(run_id, change_id, root)
     except FileNotFoundError:
         return None
     if not path.exists():
@@ -337,89 +251,78 @@ def read_descriptor(run_id: str, change_id: str,
         return None
     if not isinstance(data, dict):
         return None
-    sid = data.get("sid")
-    if not isinstance(sid, str) or session_file(sid) is None:
+    resume = data.get("resume")
+    if not isinstance(resume, str) or not _RESUME_RE.match(resume):
         return None
-
-    def _str(value: object) -> str:
-        return value if isinstance(value, str) else ""
-
+    agent = data.get("agent")
     created = data.get("created_at")
     return {
-        "sid": sid,
-        "agent": _str(data.get("agent")),
-        "cwd": _str(data.get("cwd")),
-        "provider": _str(data.get("provider")) or PROVIDER_LABEL_DEFAULT,
+        "resume": resume,
+        "agent": agent if isinstance(agent, str) else "",
         "created_at": float(created) if isinstance(created, (int, float)) else 0.0,
+        "opened": data.get("opened") is True,
     }
+
+
+def mark_opened(run_id: str, change_id: str, root: "Path | None" = None) -> bool:
+    """Record that this review's follow-up chat was readied; False when refused.
+
+    The panel reads it as "the conversation exists", so it offers to go back to it
+    instead of starting one. A follow-up start is the only writer.
+    """
+    desc = read_resume(run_id, change_id, root)
+    if desc is None:
+        return False
+    try:
+        path = resume_path(run_id, change_id, root)
+        payload = {
+            "resume": desc["resume"],
+            "agent": desc["agent"],
+            "created_at": desc["created_at"],
+            "opened": True,
+        }
+        store.atomic_write_locked(path, json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+    except Exception:
+        logger.warning("followup: could not mark the follow-up opened", exc_info=True)
+        return False
+    return True
 
 
 def resumable(run_id: str, change_id: str,
               root: "Path | None" = None) -> tuple[dict | None, str]:
-    """The descriptor plus "" when a follow-up can be started, else the reason.
+    """The resume pointer plus "" when a follow-up can be offered, else the reason.
 
-    The transcript's presence is checked HERE rather than left to the load: a
-    slot offered for a transcript that is gone resumes nothing and then answers
-    anyway, which is the one outcome worse than refusing.
+    Whether the transcript is still kept is the gateway's to answer, when the chat
+    is prepared (``ctx.chat_launch.prepare``); its record expires after
+    :data:`OFFER_MAX_IDLE_SECS`, so an older pointer is not offered either.
     """
-    desc = read_descriptor(run_id, change_id, root)
+    desc = read_resume(run_id, change_id, root)
     if desc is None:
         return None, ERR_NO_DESCRIPTOR
-    path = session_file(desc["sid"])
-    if path is None or not path.exists():
+    if desc["created_at"] and time.time() - desc["created_at"] >= OFFER_MAX_IDLE_SECS:
         return None, ERR_TRANSCRIPT_GONE
     return desc, ""
 
 
 def forget(run_id: str, change_id: str, root: "Path | None" = None) -> None:
-    """Stop offering a follow-up for this review, by dropping its descriptor.
+    """Stop offering a follow-up for this review, by dropping its pointer.
 
     Called when a review is superseded within its own run, so the panel does not
-    offer a session whose findings the run has since replaced.
-
-    It deliberately does NOT unlink the kiro-cli transcript. The only session id
-    available here comes from the descriptor, and the reviewer has shell plus a
-    predictable path to that file, so an id read back from it proves the FORM of a
-    session id and never which session Sage recorded. Deleting on that authority
-    would let a prompt-injected review name any session on the machine -- a live
-    dashboard chat included -- and have this app remove it. Transcript removal is
-    the platform's own user-controlled cleanup; this app only ever stops pointing
-    at one.
+    offer a session whose findings the run has since replaced. The gateway's record
+    of the transcript is its own, and expires on its own.
     """
     try:
-        descriptor_path(run_id, change_id, root).unlink(missing_ok=True)
+        resume_path(run_id, change_id, root).unlink(missing_ok=True)
     except (OSError, FileNotFoundError):  # pragma: no cover - defensive
-        logger.debug("followup: could not remove descriptor", exc_info=True)
-
-
-def _idle_secs(sid: str, created_at: float, now: float) -> float:
-    """How long this review's conversation has been untouched.
-
-    Measured from the transcript's own mtime rather than the descriptor's write
-    time, because a follow-up session RESUMES this file and keeps appending to it:
-    aging on the review date alone would retire the panel's offer while the
-    conversation behind it is still in use.
-    """
-    path = session_file(sid)
-    newest = created_at
-    if path is not None:
-        for candidate in (path, path.with_suffix(".jsonl")):
-            try:
-                newest = max(newest, candidate.stat().st_mtime)
-            except OSError:
-                continue
-    return now - newest
+        logger.debug("followup: could not remove the resume pointer", exc_info=True)
 
 
 def prune(max_idle_secs: float = OFFER_MAX_IDLE_SECS,
           root: "Path | None" = None) -> int:
-    """Retire follow-up offers nobody has touched. Returns how many were dropped.
+    """Retire follow-up offers past the gateway's record lifetime. Returns how many.
 
-    Only the descriptor is removed, for the same reason ``forget`` does not unlink:
-    a session id read from a worker-writable file cannot authorize deleting a
-    session. That also means an open follow-up conversation can never be hollowed
-    out by this sweep -- the worst it can do is stop the review panel from linking
-    to a conversation nobody has used in weeks.
+    Only this app's pointer is removed, and only once it is older than the record
+    it names can live, so an offer never outlives what it points at.
     """
     now = time.time()
     dropped = 0
@@ -432,26 +335,20 @@ def prune(max_idle_secs: float = OFFER_MAX_IDLE_SECS,
             continue
         for path in sorted(d.glob("*.resume.json")):
             raw = store.read_text_nolink(path, store.run_dir(run_id, root))
-            if not raw:
-                continue
-            try:
-                data = json.loads(raw)
-            except ValueError:
-                continue
-            if not isinstance(data, dict):
-                continue
-            sid = data.get("sid")
-            if not isinstance(sid, str) or session_file(sid) is None:
-                continue
-            created = data.get("created_at")
-            created_at = float(created) if isinstance(created, (int, float)) else 0.0
-            if _idle_secs(sid, created_at, now) < max_idle_secs:
+            created_at = 0.0
+            if raw:
+                try:
+                    data = json.loads(raw)
+                except ValueError:
+                    data = None
+                created = data.get("created_at") if isinstance(data, dict) else None
+                created_at = float(created) if isinstance(created, (int, float)) else 0.0
+            if created_at and now - created_at < max_idle_secs:
                 continue
             try:
                 path.unlink(missing_ok=True)
             except OSError:  # pragma: no cover - defensive
-                logger.debug("followup: could not remove an idle descriptor",
-                             exc_info=True)
+                logger.debug("followup: could not remove an idle pointer", exc_info=True)
                 continue
             dropped += 1
     return dropped

@@ -1,13 +1,12 @@
 """Every host seam this app reads, and what it does on a gateway without it.
 
 The App Kit seams (``ctx.require_owner``, ``ctx.sdk_level``, ``ctx.audit``,
-``ctx.http_app``) are read off the bound context with ``getattr``; the gateway
-helpers with no seam are looked up by name (``sage_lib/_host.py``). For each one
-this pins the fallback, and that the fallback is never MORE permissive than the
-host: no owner gate refuses every write, no redaction withholds the text, no
-link-safe reader refuses the read, no security event log refuses every tool
-approval, no fair-admission gate refuses the review, no file lock refuses the
-consolidation.
+``ctx.turns``, ``ctx.github_cli``, ``ctx.chat_launch``, ``ctx.data_home``) are read
+off the bound context with ``getattr``; the file guards and the redaction come from
+the backend SDK, looked up by name (``sage_lib/_host.py``). For each one this pins
+the fallback, and that the fallback is never MORE permissive than the host: no owner
+gate refuses every write, no redaction withholds the text, no no-follow read refuses
+the read, no file lock refuses the consolidation, no turn pool refuses the review.
 """
 
 from __future__ import annotations
@@ -26,7 +25,6 @@ from code_review_sage.sage_lib import _host as lib_host
 from code_review_sage.sage_lib import learning, report, review_pool, store
 from tests.fixtures import OwnerRequest
 from tests.harness import make_ctx
-from tests.test_review_pool import FakeHandle, _ev, _install_fake_runtime, _work_dir
 
 
 def _body(resp) -> dict:
@@ -102,11 +100,17 @@ class TestTheCapabilityReport(unittest.TestCase):
         self.assertTrue(any("App Kit level 0" in i for i in issues), issues)
         self.assertTrue(any("ctx.require_owner" in i for i in issues), issues)
         self.assertTrue(any("ctx.audit" in i for i in issues), issues)
-        self.assertTrue(any("ctx.http_app" in i for i in issues), issues)
+        self.assertTrue(any(f"needs {lib_host.REQUIRED_SDK_LEVEL}" in i for i in issues), issues)
 
-    def test_a_level_1_gateway_reports_only_what_it_lacks(self) -> None:
-        ctx = make_ctx(Path(tempfile.mkdtemp()), http_app={"state": SimpleNamespace()})
-        self.assertEqual(_host.capability_issues(ctx), [])
+    def test_a_current_gateway_reports_only_the_seams_it_lacks(self) -> None:
+        from tests.host_seam_fakes import FakeGithubCli, FakeTurns
+
+        bare = make_ctx(Path(tempfile.mkdtemp()))
+        issues = _host.capability_issues(bare)
+        self.assertTrue(any("ctx.turns" in i for i in issues), issues)
+        self.assertTrue(any("ctx.github_cli" in i for i in issues), issues)
+        full = make_ctx(Path(tempfile.mkdtemp()), turns=FakeTurns(), github_cli=FakeGithubCli())
+        self.assertEqual(_host.capability_issues(full), [])
 
     def test_a_context_naming_another_data_dir_is_logged(self) -> None:
         ctx = make_ctx(Path(tempfile.mkdtemp()))
@@ -117,18 +121,18 @@ class TestTheCapabilityReport(unittest.TestCase):
 
 
 class TestRedactionFailsClosed(unittest.TestCase):
-    def test_the_host_passes_are_used(self) -> None:
-        from kiro_crew.security import redact_credentials
+    def test_the_host_pass_is_used(self) -> None:
+        from kiro_crew.apps import backend_sdk
         from kiro_crew.testing.synthetic_credentials import github_classic
 
-        self.assertIs(store.redact_credentials, redact_credentials)
+        self.assertIs(store.scrub_outbound, backend_sdk.scrub_outbound)
         # A token in its published format (a valid checksum): the host's rule table
         # masks nothing else.
         token = github_classic(seed=119)
         self.assertNotIn(token, store.redact_text("token " + token))
 
-    def test_no_host_passes_withhold_the_text(self) -> None:
-        with mock.patch.object(store, "redact_credentials", None):
+    def test_no_host_pass_withholds_the_text(self) -> None:
+        with mock.patch.object(store, "scrub_outbound", None):
             self.assertEqual(store.redact_text("anything at all"), store.REDACTION_UNAVAILABLE)
             self.assertEqual(store.redact_text(""), "")
             # Every other module's redactor is this one.
@@ -138,94 +142,80 @@ class TestRedactionFailsClosed(unittest.TestCase):
             self.assertEqual(pipeline._redact("x"), store.REDACTION_UNAVAILABLE)
             self.assertEqual(review_driver._redact("x"), store.REDACTION_UNAVAILABLE)
 
+    def test_a_pass_that_fails_withholds_the_text(self) -> None:
+        def _boom(_text):
+            raise RuntimeError("no policy")
 
-class TestLinkSafeReadsFailClosed(unittest.TestCase):
+        with mock.patch.object(store, "scrub_outbound", _boom):
+            self.assertEqual(store.redact_text("anything"), store.REDACTION_UNAVAILABLE)
+
+
+class TestNoFollowReadsFailClosed(unittest.TestCase):
     def test_no_host_reader_refuses_even_a_real_file(self) -> None:
         tmp = Path(tempfile.mkdtemp())
         target = tmp / "rec.json"
         target.write_text('{"ok": true}', encoding="utf-8")
         self.assertEqual(store.read_json_nolink(target, tmp), {"ok": True})
-        with mock.patch.object(store, "hooks", None):
+        with mock.patch.object(store, "read_bytes_nofollow", None):
             self.assertIsNone(store.read_json_nolink(target, tmp))
             self.assertIsNone(store.read_text_nolink(target, tmp))
 
 
-class TestTheHostLookup(unittest.TestCase):
-    def test_a_missing_module_or_name_is_none(self) -> None:
-        self.assertIsNone(lib_host.module("kiro_crew.no_such_module_here"))
-        self.assertIsNone(lib_host.attr("kiro_crew.security", "no_such_name"))
-        self.assertIsNotNone(lib_host.attr("kiro_crew.security", "redact_credentials"))
+class TestTheSdkLookup(unittest.TestCase):
+    def test_a_missing_name_is_none_and_a_published_one_is_the_sdks(self) -> None:
+        from kiro_crew.apps import backend_sdk
+
+        self.assertIsNone(lib_host.sdk("no_such_name_here"))
+        self.assertIs(lib_host.sdk("atomic_write"), backend_sdk.atomic_write)
+        with self.assertRaises(lib_host.HostCapabilityMissing):
+            lib_host.require_sdk("no_such_name_here")
+
+    def test_an_sdk_older_than_the_app_requires_reads_as_absent(self) -> None:
+        with mock.patch.object(lib_host, "_sdk_module", lambda: SimpleNamespace(
+                SDK_LEVEL=lib_host.REQUIRED_SDK_LEVEL - 1, atomic_write=object())):
+            self.assertIsNone(lib_host.sdk("atomic_write"))
+
+    def test_a_seam_below_the_level_reads_as_absent(self) -> None:
+        old = SimpleNamespace(sdk_level=lib_host.REQUIRED_SDK_LEVEL - 1, turns=object())
+        lib_host.bind(old)
+        self.assertIsNone(lib_host.seam("turns"))
+        new = SimpleNamespace(sdk_level=lib_host.REQUIRED_SDK_LEVEL, turns=object())
+        lib_host.bind(new)
+        self.assertIs(lib_host.seam("turns"), new.turns)
+
+    def test_the_data_home_is_the_gateways(self) -> None:
+        from kiro_crew.config.paths import config_dir
+
+        self.assertEqual(store.crew_home(), Path(config_dir()))
 
     def test_the_slug_grammar_restatement_is_the_hosts(self) -> None:
         from kiro_crew.artifacts import _SLUG_RE
 
-        self.assertIs(report._SLUG_RE, _SLUG_RE)
-        # The fallback a host without the name gets is the same pattern.
-        import ast
-
-        tree = ast.parse(Path(report.__file__).read_text(encoding="utf-8"))
-        fallbacks = [
-            node.args[0].value
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Call)
-            and ast.unparse(node.func) == "re.compile"
-            and node.args
-            and isinstance(node.args[0], ast.Constant)
-            and "{0,78}" in str(node.args[0].value)
-        ]
-        self.assertEqual(fallbacks, [_SLUG_RE.pattern])
+        self.assertEqual(report._SLUG_RE.pattern, _SLUG_RE.pattern)
 
 
 class TestTheConsolidationLockFailsClosed(unittest.TestCase):
     def test_no_host_lock_helpers_refuse_the_lock(self) -> None:
-        with mock.patch.object(learning, "platform_compat", None):
+        with mock.patch.object(learning, "_file_lock", None):
             with self.assertRaises(OSError):
-                learning._platform_compat()
+                learning._lock_helpers()
+
+    def test_the_slug_reporter_matches_the_hosts(self) -> None:
+        from kiro_crew.slugs import refused_slug_char
+
+        for typed in ("ok-name", "Отчет", "İstanbul", "a\u202eb", "u\u0308", "a b", ".x"):
+            with self.subTest(typed=typed):
+                self.assertEqual(learning.refused_slug_char(typed), refused_slug_char(typed))
 
 
-class TestToolApprovalFailsClosed(unittest.IsolatedAsyncioTestCase):
-    async def test_no_security_event_log_refuses_every_tool(self) -> None:
-        script = [_ev(review_pool.EVENT_PERMISSION_REQUEST, request_id="r1",
-                      title="shell", tool_kind="execute")]
-        _install_fake_runtime(self, script=script)
-        floor = mock.Mock(return_value=None)
-        handles: list[FakeHandle] = []
-        real_create = None
-
-        with mock.patch.object(review_pool, "_sel", None), \
-                mock.patch.object(review_pool, "refusal_for", floor), \
-                mock.patch.object(review_pool, "_steer_host_deny", None):
-            pool = review_pool.ReviewPool(work_dir=_work_dir(self))
+class TestTheReviewFailsClosed(unittest.IsolatedAsyncioTestCase):
+    async def test_no_turn_pool_refuses_the_review(self) -> None:
+        _host.bind(make_ctx(Path(tempfile.mkdtemp())))
+        pool = review_pool.ReviewPool()
+        with self.assertRaises(review_pool.ReviewRuntimeUnavailable):
+            await pool.send("t", work_dir=tempfile.mkdtemp())
+        with self.assertRaises(review_pool.ReviewRuntimeUnavailable):
             await pool.begin_batch()
-            runtime, _backend = await pool._holder.acquire()
-            real_create = runtime.create_session
-
-            async def _create(*a, **k):
-                h = await real_create(*a, **k)
-                handles.append(h)
-                return h
-
-            runtime.create_session = _create
-            await pool.send("t")
-            await pool.end_batch()
-        self.assertEqual(handles[0].rejections, ["r1"])
-        self.assertEqual(handles[0].approvals, [])
-        floor.assert_not_called()
-
-    async def test_no_fair_admission_gate_refuses_the_review(self) -> None:
-        real = lib_host.attr
-
-        def _attr(module, name):
-            if module.startswith("kiro_crew.shared_crew"):
-                return None
-            return real(module, name)
-
-        _install_fake_runtime(self)
-        pool = review_pool.ReviewPool(work_dir=_work_dir(self))
-        with mock.patch.object(review_pool._host, "attr", _attr):
-            with self.assertRaisesRegex(RuntimeError, "no Shared Crew admission gate"):
-                await pool.send("t")
-        await pool.shutdown()
 
 
 class TestTheLoopBoundLock(unittest.TestCase):
@@ -241,20 +231,6 @@ class TestTheLoopBoundLock(unittest.TestCase):
         self.assertFalse(lock.locked())
 
 
-class TestTheFolderHelpersFallBackSafely(unittest.TestCase):
-    def test_without_the_mate_home_helper_no_folder_is_adopted(self) -> None:
-        self.assertTrue(_host._fallback_home_owner_of([], "any"))
-
-    def test_the_order_fallback_appends(self) -> None:
-        self.assertEqual(_host._fallback_next_folder_order([]), 0)
-        self.assertEqual(_host._fallback_next_folder_order([{"order": 3}, {"order": 1}]), 4)
-
-    def test_the_host_helpers_are_used_when_present(self) -> None:
-        from kiro_crew.dashboard.mate_folders import home_owner_of
-
-        self.assertIs(_host.home_owner_of, home_owner_of)
-
-
 class TestTheFallbackWrite(unittest.TestCase):
     def test_it_publishes_whole_and_owner_only(self) -> None:
         import os
@@ -268,7 +244,7 @@ class TestTheFallbackWrite(unittest.TestCase):
         if os.name == "posix":
             self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
         self.assertEqual(_host._fallback_read_bytes_with_retry(target), b"[]")
-        self.assertEqual(_host._fallback_loads_user_json("\ufeff[1]"), [1])
+        self.assertEqual(_host.loads_user_json("\ufeff[1]"), [1])
 
 
 if __name__ == "__main__":

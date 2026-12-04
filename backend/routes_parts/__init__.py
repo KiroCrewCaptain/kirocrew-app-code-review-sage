@@ -8,7 +8,7 @@ Each part holds functions moved verbatim from the one-module file.
 :func:`backend._compose.compose` makes every function a part defines run on
 the facade's globals rather than its own. The app's tests load a private copy of
 ``backend/routes.py`` per test and rebind its names (``_RUNS``, ``_save_runs``,
-``_KNOWN_MODELS`` and more), and each copy composes the parts onto
+``_CONSOLIDATE_STATE`` and more), and each copy composes the parts onto
 its own namespace, so the routes stay ONE namespace per load, as the one-module file
 was. Three consequences follow:
 
@@ -21,8 +21,7 @@ was. Three consequences follow:
   it logs through the facade's ``logger``; its source file differs, so a log record's
   ``filename`` and ``lineno`` name the part.
 * State stays on the facade. The run registry, the locks, the claims, the background
-  task set, the cached dashboard state, the known models and the consolidation state
-  are facade globals, so a ``global`` write in a part lands there and a test that
+  task set and the consolidation state are facade globals, so a ``global`` write in a part lands there and a test that
   rebinds one there is the binding every function sees.
 
 The follow-up endpoints, ``register_routes`` and the lifecycle hooks stay in the

@@ -2,109 +2,84 @@
 
 It deliberately bypasses ``run_gh_json`` because ``--jq .login`` emits a BARE
 STRING that the JSONL dict parser cannot represent, so it carries its own copy of
-the error mapping. That copy is the thing under test here: "no gh" and "not
-authenticated" must raise :class:`~sage_lib.discovery.GhSetupError` (the UI offers
-setup instructions), while every other failure — non-zero exit, timeout, OSError,
-empty output — must degrade to ``None`` rather than blocking the repo picker.
+the error mapping. That copy is the thing under test here: "no gh", "not
+authenticated" and a gateway refusal the person can clear must raise
+:class:`~sage_lib.discovery.GhSetupError` (the UI offers setup instructions); a
+non-zero exit, a timeout, an ``OSError`` and empty output must degrade to ``None``
+rather than blocking the repo picker; and any other gateway refusal or run error
+stays a :class:`~sage_lib.discovery.GhError` (the route answers 502), never "no
+login".
 
-Patched the same way as ``test_discovery.py``: ``gh_bin`` plus
-``subprocess.run``, so no real ``gh`` is required.
+Driven through the gateway's seam the same way as ``test_discovery.py``: a bound
+:class:`tests.host_seam_fakes.FakeGithubCli`, so no real ``gh`` is required.
 """
-import subprocess
-import tempfile
 import unittest
-import unittest.mock
-from pathlib import Path
 
-_APP_ROOT = Path(__file__).resolve().parent.parent
+from code_review_sage.sage_lib import discovery
 
-from code_review_sage.sage_lib import discovery  # noqa: E402
-
-
-def _stub_bin(name: str) -> str:
-    """An absolute ``which``-style stub path that is valid on every platform.
-
-    Absolute because the PATH-hijack guards refuse a relative binary path, and with a
-    directory component because some call sites take ``Path(x).name`` -- a bare name
-    would make that assertion vacuous. Rooted at ``tempfile.gettempdir()``, the
-    portable root the cross-platform gate recommends, rather than a ``/usr/bin``
-    literal that does not exist on Windows. Nothing is created or executed here.
-    """
-    return str(Path(tempfile.gettempdir()) / "stub-bin" / name)
-
-
-def _proc(returncode=0, stdout="", stderr=""):
-    """Stand in for what ``subprocess.run`` hands ``github_runner.run_gh``.
-
-    A real ``CompletedProcess`` carrying BYTES: ``run_gh`` decodes the streams
-    itself (strictly, as UTF-8) instead of letting subprocess guess with the
-    locale codec, so a ``SimpleNamespace`` of ``str`` has neither ``args`` nor
-    ``decode``.
-    """
-    return subprocess.CompletedProcess(
-        args=["gh"],
-        returncode=returncode,
-        stdout=stdout.encode("utf-8") if isinstance(stdout, str) else stdout,
-        stderr=stderr.encode("utf-8") if isinstance(stderr, str) else stderr,
-    )
+from .test_discovery import answering, bind_github_cli
 
 
 class TestCurrentLogin(unittest.TestCase):
-    def test_returns_the_bare_login_and_asks_gh_for_it_as_list_argv(self):
-        captured: dict = {}
-
-        def _fake_run(argv, *args, **kwargs):
-            captured["argv"] = argv
-            return _proc(stdout="octocat\n")
-
-        with unittest.mock.patch.object(discovery, "gh_bin", return_value=_stub_bin("gh")), \
-             unittest.mock.patch.object(discovery.subprocess, "run", side_effect=_fake_run):
-            self.assertEqual(discovery.current_login(), "octocat")
-        self.assertIsInstance(captured["argv"], list)
-        self.assertEqual(captured["argv"], [_stub_bin("gh"), "api", "user", "--jq", ".login"])
+    def test_returns_the_bare_login_and_asks_the_gateway_for_it(self):
+        cli = bind_github_cli(answering("octocat\n"))
+        self.assertEqual(discovery.current_login(), "octocat")
+        self.assertEqual(len(cli.calls), 1)
+        self.assertEqual(cli.calls[0]["args"], ["api", "user", "--jq", ".login"])
+        self.assertEqual(cli.calls[0]["command"], "GET user")
+        self.assertEqual(cli.calls[0]["pin_host"], "")
 
     def test_empty_output_is_no_login_not_an_empty_string(self):
-        with unittest.mock.patch.object(discovery, "gh_bin", return_value=_stub_bin("gh")), \
-             unittest.mock.patch.object(discovery.subprocess, "run",
-                                        return_value=_proc(stdout="   \n")):
-            self.assertIsNone(discovery.current_login())
+        bind_github_cli(answering("   \n"))
+        self.assertIsNone(discovery.current_login())
 
     def test_an_unauthenticated_gh_is_a_setup_error_the_ui_can_act_on(self):
-        with unittest.mock.patch.object(discovery, "gh_bin", return_value=_stub_bin("gh")), \
-             unittest.mock.patch.object(
-                discovery.subprocess, "run",
-                return_value=_proc(returncode=1, stderr="gh: To get started, run: gh auth login")):
-            with self.assertRaises(discovery.GhSetupError) as ctx:
-                discovery.current_login()
+        bind_github_cli(answering(returncode=1, stderr="gh: To get started, run: gh auth login"))
+        with self.assertRaises(discovery.GhSetupError) as ctx:
+            discovery.current_login()
         self.assertIn("not authenticated", str(ctx.exception))
 
     def test_any_other_non_zero_exit_degrades_to_none(self):
         """A transient API failure must not be reported as a broken gh install."""
-        with unittest.mock.patch.object(discovery, "gh_bin", return_value=_stub_bin("gh")), \
-             unittest.mock.patch.object(discovery.subprocess, "run",
-                                        return_value=_proc(returncode=1, stderr="502 bad gateway")):
-            self.assertIsNone(discovery.current_login())
+        bind_github_cli(answering(returncode=1, stderr="502 bad gateway"))
+        self.assertIsNone(discovery.current_login())
 
-    def test_a_missing_gh_binary_is_a_setup_error(self):
-        with unittest.mock.patch.object(discovery, "gh_bin", return_value=_stub_bin("gh")), \
-             unittest.mock.patch.object(discovery.subprocess, "run",
-                                        side_effect=FileNotFoundError("gh")):
-            with self.assertRaises(discovery.GhSetupError) as ctx:
-                discovery.current_login()
+    def test_no_gh_on_the_gateway_host_is_a_setup_error(self):
+        bind_github_cli(answering(error="gh_unavailable"))
+        with self.assertRaises(discovery.GhSetupError) as ctx:
+            discovery.current_login()
         self.assertIn("not installed", str(ctx.exception))
 
     def test_a_timeout_degrades_to_none(self):
-        with unittest.mock.patch.object(discovery, "gh_bin", return_value=_stub_bin("gh")), \
-             unittest.mock.patch.object(
-                discovery.subprocess, "run",
-                side_effect=subprocess.TimeoutExpired(cmd=["gh"], timeout=1)):
-            self.assertIsNone(discovery.current_login())
+        bind_github_cli(answering(error="timeout"))
+        self.assertIsNone(discovery.current_login())
 
     def test_an_os_error_degrades_to_none(self):
-        with unittest.mock.patch.object(discovery, "gh_bin", return_value=_stub_bin("gh")), \
-             unittest.mock.patch.object(discovery.subprocess, "run",
-                                        side_effect=OSError("EAGAIN")):
-            self.assertIsNone(discovery.current_login())
+        def _raise(_args, _input):
+            raise OSError("EAGAIN")
+
+        bind_github_cli(_raise)
+        self.assertIsNone(discovery.current_login())
+
+    def test_a_refusal_the_person_can_clear_is_a_setup_error(self):
+        for refused in ("not_enabled", "command_not_approved"):
+            with self.subTest(refused=refused):
+                bind_github_cli(answering(refused=refused))
+                with self.assertRaises(discovery.GhSetupError):
+                    discovery.current_login()
+
+    def test_a_gateway_failure_is_an_error_not_no_login(self):
+        for kwargs in ({"refused": "invalid_arguments"}, {"error": "audit_unavailable"}):
+            with self.subTest(**kwargs):
+                bind_github_cli(answering(**kwargs))
+                with self.assertRaises(discovery.GhError) as ctx:
+                    discovery.current_login()
+                self.assertNotIsInstance(ctx.exception, discovery.GhSetupError)
+
+    def test_no_seam_is_a_setup_error(self):
+        # The autouse context declares no ``ctx.github_cli``.
+        with self.assertRaises(discovery.GhSetupError):
+            discovery.current_login()
 
 
 if __name__ == "__main__":  # pragma: no cover

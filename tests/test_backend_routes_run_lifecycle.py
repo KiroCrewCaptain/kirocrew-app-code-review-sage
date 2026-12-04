@@ -1,11 +1,12 @@
 """Backend-route tests: a review run from preflight to retention.
 
-The runtime is checked before anything spawns, and runs and reviewers execute one at a time.
-Only a fully delivered auto-post lets the result records be cleaned up: a partial or failed
-one keeps the records the retry needs, and a successful retry repairs the reviewed index. A
-restart clears a stranded posting flag, the startup reap and layout pass stay off the event
-loop, retention never evicts a live run, and the skipped reasons the failure mapping knows
-render distinct, cause-naming sentences.
+The gateway's turn pool is checked before anything is dispatched, and runs and reviewers
+execute one at a time. Only a fully delivered auto-post lets the result records be cleaned
+up: a partial or failed one keeps the records the retry needs, and a successful retry
+repairs the reviewed index. A restart clears a stranded posting flag, the startup reap and
+layout pass stay off the event loop, retention never evicts a live run, the skipped reasons
+the failure mapping knows render distinct, cause-naming sentences, and a run's end is
+pushed to the owner through the push route.
 """
 
 import json
@@ -20,8 +21,10 @@ from pathlib import Path
 import pytest
 from aiohttp import web
 
-from tests.harness import mount
+from tests.harness import make_ctx, mount
+from tests.host_seam_fakes import FakeTurns
 from code_review_sage.sage_lib import review_driver as _rd
+from code_review_sage.sage_lib import review_pool as _rp
 from code_review_sage.sage_lib.review_driver import _all_delivered
 
 from tests.backend_routes_helpers import (
@@ -36,6 +39,10 @@ async def _noop_save() -> None:
     file IO (see ``_write_runs``), so a plain ``lambda: None`` stub is
     not awaitable and the patched call site would raise instead of no-op.
     """
+
+
+async def _noop_notify(run) -> None:
+    """Stand-in for ``routes._notify_finished``: no push to a gateway in these tests."""
 
 
 class TestRecordsSurviveAnIncompletePost:
@@ -562,6 +569,26 @@ class TestRetryRepairsTheReviewedIndex(unittest.TestCase):
         )
 
 
+class _BatchPool:
+    """``review_pool.get_pool()``'s bracket, recorded."""
+
+    def __init__(self):
+        self.calls: list[str] = []
+
+    async def begin_batch(self):
+        self.calls.append("begin")
+
+    async def end_batch(self):
+        self.calls.append("end")
+
+
+def _with_turns():
+    """Bind a context whose ``ctx.turns`` offers the pool, so the preflight passes."""
+    from code_review_sage.backend import _host
+
+    _host.bind(make_ctx(Path(os.environ["KIROCREW_HOME"]), turns=FakeTurns()))
+
+
 class TestWholeRunsSerialize:
     """A second run's body must not start while the first is still reviewing."""
 
@@ -570,6 +597,7 @@ class TestWholeRunsSerialize:
         import asyncio
 
         mod = _load_routes_module()
+        _with_turns()
 
         overlapped = []
         inside = 0
@@ -593,22 +621,19 @@ class TestWholeRunsSerialize:
         monkeypatch.setattr(mod, "_claim_changes_under_lock", lambda run, changes: list(changes))
         monkeypatch.setattr(mod, "_record_reviewed", lambda run: None)
         monkeypatch.setattr(mod, "_make_progress", lambda run: None)
+        monkeypatch.setattr(mod, "_notify_finished", _noop_notify)
 
-        class _Pool:
-            async def begin_batch(self):
-                return None
-
-            async def end_batch(self):
-                return None
-
-        monkeypatch.setattr(mod.review_pool, "get_pool", lambda: _Pool())
+        monkeypatch.setattr(mod.review_pool, "get_pool", lambda: _BatchPool())
         monkeypatch.setattr(
             mod.review_pool, "make_sync_dispatch", lambda loop, pool: (lambda *a, **k: {"ok": True})
         )
 
         runs = [{"run_id": f"run-{i}"} for i in range(3)]
-        await asyncio.gather(
-            *(mod._run_review_bg(r, [f"https://x/pull/{i}"]) for i, r in enumerate(runs))
+        await asyncio.wait_for(
+            asyncio.gather(
+                *(mod._run_review_bg(r, [f"https://x/pull/{i}"]) for i, r in enumerate(runs))
+            ),
+            timeout=60,
         )
 
         assert not overlapped, "two run bodies were inside run_review at once"
@@ -617,9 +642,8 @@ class TestWholeRunsSerialize:
 class TestReviewersSerialize:
     """Reviewers inside one run are serialized.
 
-    Workers share the staging directory and each has file tools, so two live at
-    once lets one write another change's record between that slot being cleared
-    and its own worker writing -- findings attributed to the wrong pull request.
+    The run registry, the reviewed-head index and the published report are shared, and
+    one reviewer at a time keeps a run's claims and its report its own.
     """
 
     @pytest.mark.asyncio
@@ -627,6 +651,7 @@ class TestReviewersSerialize:
         import asyncio
 
         mod = _load_routes_module()
+        _with_turns()
 
         seen: dict = {}
 
@@ -638,27 +663,36 @@ class TestReviewersSerialize:
         monkeypatch.setattr(mod, "_claim_changes_under_lock", lambda run, changes: list(changes))
         monkeypatch.setattr(mod, "_record_reviewed", lambda run: None)
         monkeypatch.setattr(mod, "_make_progress", lambda run: None)
+        monkeypatch.setattr(mod, "_notify_finished", _noop_notify)
 
-        class _Pool:
-            async def begin_batch(self):
-                return None
+        pools: list[_BatchPool] = []
 
-            async def end_batch(self):
-                return None
+        def _pool():
+            pools.append(_BatchPool())
+            return pools[-1]
 
-        monkeypatch.setattr(mod.review_pool, "get_pool", lambda: _Pool())
+        monkeypatch.setattr(mod.review_pool, "get_pool", _pool)
         monkeypatch.setattr(
             mod.review_pool, "make_sync_dispatch", lambda loop, pool: (lambda *a, **k: {"ok": True})
         )
 
         runs = [{"run_id": f"run-{i}"} for i in range(3)]
-        await asyncio.gather(
-            *(mod._run_review_bg(r, [f"https://x/pull/{i}"]) for i, r in enumerate(runs))
+        await asyncio.wait_for(
+            asyncio.gather(
+                *(mod._run_review_bg(r, [f"https://x/pull/{i}"]) for i, r in enumerate(runs))
+            ),
+            timeout=60,
         )
 
         assert seen.get("concurrency") == 1, (
             "the backend must ask for one reviewer at a time; got " f"{seen.get('concurrency')!r}"
         )
+        # The run hands the driver the archiver bound to the gateway's loop, and a
+        # preflight that passed: this gateway offers the app its pooled turns.
+        assert callable(seen.get("archiver"))
+        assert seen["preflight"]() == ""
+        # Each run opened its batch once and closed it once.
+        assert [p.calls for p in pools] == [["begin", "end"]] * 3
 
 
 class TestFailureStringMapping(unittest.TestCase):
@@ -708,27 +742,36 @@ class TestFailureStringMapping(unittest.TestCase):
         self.assertNotIn("never ran", found_nothing)
 
     def test_specific_error_text_outranks_the_reason_mapping(self):
-        # A record carrying the preflight's own message (which names the missing
-        # runtime) surfaces that message verbatim rather than the generic map.
+        # A record carrying the preflight's own message (which names what the gateway
+        # does not offer) surfaces that message verbatim rather than the generic map.
         out = self.mod._first_change_error(
             {
                 "per_change": [
                     {
-                        "deep_error": "the reviewer cannot run: no kiro-cli executable was "
-                        "found on this host",
+                        "deep_error": self.mod.review_pool.runtime_preflight(),
                         "skipped_reason": "runtime_unavailable",
                     }
                 ]
             }
         )
-        self.assertIn("kiro-cli", out)
+        self.assertIn("no unattended agent turns", out)
+
+    def test_an_engine_refusal_names_the_engine_and_keeps_its_token(self):
+        # A change the gateway refused for the engine it would run on carries the
+        # message a person can act on, and its cause as a token the UI translates.
+        message = self.mod.review_pool.ENGINE_UNSUPPORTED_MESSAGE
+        sentence, token = self.mod._first_change_failure(
+            {"per_change": [{"deep_error": message, "skipped_reason": "review_engine_unsupported"}]}
+        )
+        self.assertEqual(sentence, message)
+        self.assertEqual(token, "review_engine_unsupported")
 
 
 class TestRuntimePreflightWiring(unittest.IsolatedAsyncioTestCase):
-    """The review path checks the runtime BEFORE spawning anything.
+    """The review path checks the gateway's turn pool BEFORE dispatching anything.
 
-    On a host that cannot spawn a reviewer, the run must fail fast with an error
-    naming the missing runtime — the batch is never opened, no session is
+    On a gateway that offers the app no unattended pooled turns, the run must fail fast
+    with an error naming what is missing — the batch is never opened, no task is
     dispatched, and every change's progress carries the discriminated reason —
     instead of "completing" and reporting an untriageable "no result record".
     """
@@ -748,28 +791,7 @@ class TestRuntimePreflightWiring(unittest.IsolatedAsyncioTestCase):
         else:
             os.environ["KIROCREW_HOME"] = self._old_home
 
-    async def test_failing_preflight_fails_the_run_without_spawning(self):
-        batch_calls: list[str] = []
-
-        class _FakePool:
-            async def begin_batch(self):
-                batch_calls.append("begin")
-
-            async def end_batch(self):
-                batch_calls.append("end")
-
-        def _refuse_dispatch(loop, pool, **kw):
-            def dispatch(task, timeout=0, **kwargs):
-                raise AssertionError(
-                    "a session was dispatched despite a " "failed runtime preflight"
-                )
-
-            return dispatch
-
-        async def _noop_async(*a, **k):
-            return None
-
-        url = "https://github.com/kirodotdev/KiroCrew/pull/33"
+    def _run(self, url):
         run: dict = {
             "run_id": "rp1",
             "status": "running",
@@ -778,26 +800,131 @@ class TestRuntimePreflightWiring(unittest.IsolatedAsyncioTestCase):
             "progress": {},
         }
         self.mod._RUNS = [run]
+        return run
+
+    async def _drive(self, run, url, pool):
+        def _refuse_dispatch(loop, pool, **kw):
+            def dispatch(task, timeout=0, **kwargs):
+                raise AssertionError(
+                    "a session was dispatched despite a " "failed runtime preflight"
+                )
+
+            return dispatch
+
         with (
-            unittest.mock.patch.object(
-                self.mod.review_pool,
-                "runtime_preflight",
-                lambda: "the reviewer cannot run: no kiro-cli executable was " "found on this host",
-            ),
-            unittest.mock.patch.object(self.mod.review_pool, "get_pool", lambda: _FakePool()),
+            unittest.mock.patch.object(self.mod.review_pool, "get_pool", lambda: pool),
             unittest.mock.patch.object(
                 self.mod.review_pool, "make_sync_dispatch", _refuse_dispatch
             ),
-            unittest.mock.patch.object(self.mod, "_save_runs", _noop_async),
-            unittest.mock.patch.object(self.mod, "_notify_finished", _noop_async),
+            unittest.mock.patch.object(self.mod, "_save_runs", _noop_save),
+            unittest.mock.patch.object(self.mod, "_notify_finished", _noop_notify),
         ):
             await self.mod._run_review_bg(run, [url])
 
-        self.assertEqual(batch_calls, [])  # runtime never spawned
+    def _assert_failed_with(self, run, url, words):
         self.assertEqual(run["status"], "error")
-        self.assertIn("kiro-cli", run["error"])
+        self.assertIn(words, run["error"])
+        self.assertEqual(run["reason"], "runtime_unavailable")
         entry = run["progress"][_rd.change_id_for(url)]
         self.assertEqual(entry["phase"], "failed")
-        self.assertIn("kiro-cli", entry["error"])
+        self.assertIn(words, entry["error"])
         recs = run["summary"]["per_change"]
         self.assertEqual(recs[0]["skipped_reason"], "runtime_unavailable")
+
+    async def test_a_gateway_with_no_turn_pool_fails_the_run_without_dispatching(self):
+        # The bound context hands no ``ctx.turns``: the real preflight says so.
+        self.assertTrue(self.mod.review_pool.runtime_preflight())
+        url = "https://github.com/kirodotdev/KiroCrew/pull/33"
+        run = self._run(url)
+        pool = _BatchPool()
+        await self._drive(run, url, pool)
+
+        self.assertEqual(pool.calls, [])  # the batch was never opened
+        self._assert_failed_with(run, url, "no unattended agent turns")
+
+    async def test_a_refused_batch_fails_the_same_way_and_is_never_closed(self):
+        """The bracket can refuse too; that verdict takes the preflight's channel."""
+        _with_turns()
+        self.assertEqual(self.mod.review_pool.runtime_preflight(), "")
+        url = "https://github.com/kirodotdev/KiroCrew/pull/34"
+        run = self._run(url)
+
+        class _RefusingPool(_BatchPool):
+            async def begin_batch(self):
+                self.calls.append("begin")
+                raise _rp.ReviewRuntimeUnavailable("the pool is shut down")
+
+        pool = _RefusingPool()
+        await self._drive(run, url, pool)
+
+        self.assertEqual(pool.calls, ["begin"])  # no end_batch for a batch never opened
+        self._assert_failed_with(run, url, "the pool is shut down")
+
+
+class TestTheRunEndNotifiesThroughThePushRoute(unittest.IsolatedAsyncioTestCase):
+    """A review takes minutes, so its end is pushed to the owner's bell.
+
+    Through the push route every app may call, on the channel the manifest declares
+    (``gateway_api.push_notification``); the gateway names this app as the source.
+    Best-effort: a failed push never touches the run.
+    """
+
+    def setUp(self):
+        self.mod = _load_routes_module()
+        self.pushed: list[tuple[str, str]] = []
+
+        async def _push(title, body):
+            self.pushed.append((title, body))
+
+        patch = unittest.mock.patch.object(self.mod.gateway_api, "push_notification", _push)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def _run(self, **over):
+        run = {"run_id": "n1", "changes": ["https://github.com/acme/widget/pull/7"]}
+        run.update(over)
+        return run
+
+    async def test_a_finished_run_is_pushed_with_its_bands(self):
+        summary = {"report": {"bands": {"red": 2, "yellow": 1}}}
+        await self.mod._notify_finished(self._run(status="done", summary=summary))
+        self.assertEqual(len(self.pushed), 1)
+        title, body = self.pushed[0]
+        self.assertEqual(title, "Code review ready")
+        self.assertIn("acme/widget/pull/7", body)
+        self.assertIn("2 needs review", body)
+        self.assertIn("1 worth a glance", body)
+
+    async def test_a_clean_run_says_nothing_was_flagged(self):
+        await self.mod._notify_finished(self._run(status="done"))
+        self.assertIn("nothing flagged", self.pushed[0][1])
+
+    async def test_a_failed_run_is_pushed_with_its_error(self):
+        await self.mod._notify_finished(self._run(status="error", error="the review turn failed"))
+        title, body = self.pushed[0]
+        self.assertEqual(title, "Code review failed")
+        self.assertIn("the review turn failed", body)
+
+    async def test_a_cancelled_or_live_run_stays_silent(self):
+        for status in ("cancelled", "running", "interrupted"):
+            await self.mod._notify_finished(self._run(status=status))
+        self.assertEqual(self.pushed, [])
+
+    async def test_a_post_outcome_is_pushed_too(self):
+        await self.mod._notify_posted(self._run(status="done"), 3, False)
+        await self.mod._notify_posted(self._run(status="done", post_error="gh refused"), 0, True)
+        self.assertEqual(
+            [t for t, _b in self.pushed], ["Review comments posted", "Posting review comments failed"]
+        )
+        self.assertIn("3 comments", self.pushed[0][1])
+        self.assertIn("gh refused", self.pushed[1][1])
+
+    async def test_a_failed_push_never_reaches_the_run(self):
+        async def _refused(title, body):
+            raise self.mod.gateway_api.GatewayUnavailable("no origin")
+
+        run = self._run(status="done")
+        with unittest.mock.patch.object(self.mod.gateway_api, "push_notification", _refused):
+            await self.mod._notify_finished(run)  # must not raise
+            await self.mod._notify_posted(run, 1, False)  # must not raise
+        self.assertEqual(run["status"], "done")

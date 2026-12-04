@@ -215,6 +215,24 @@ class TestRepoSegmentWidth(unittest.TestCase):
         self.assertEqual(A.GITHUB_MAX_OWNER_CHARS, github_runner.GITHUB_MAX_OWNER_CHARS)
         self.assertEqual(A.GITHUB_MAX_REPO_CHARS, github_runner.GITHUB_MAX_REPO_CHARS)
 
+    def test_a_repo_at_the_limit_is_one_the_gateway_runs_gh_for(self):
+        # Every gh call runs through the gateway's command catalog, which bounds an
+        # owner and a repository segment at the same widths: a repo this parser
+        # accepts is one whose open pull requests the gateway will list.
+        from kiro_crew.apps import github_cli_commands as catalog
+
+        from tests.host_seam_fakes import declared_gh_commands
+
+        def listing(owner, repo):
+            return ["api", f"repos/{owner}/{repo}/pulls?state=open&per_page=100"]
+
+        owner = "o" * A.GITHUB_MAX_OWNER_CHARS
+        repo = "r" * A.GITHUB_MAX_REPO_CHARS
+        self.assertEqual(A.parse_repo_ref(f"https://github.com/{owner}/{repo}")[1:], (owner, repo))
+        self.assertIsNotNone(catalog.match(listing(owner, repo), declared_gh_commands()))
+        self.assertIsNone(catalog.match(listing(owner + "o", repo), declared_gh_commands()))
+        self.assertIsNone(catalog.match(listing(owner, repo + "r"), declared_gh_commands()))
+
 
 def _list_gitlab_host(host: str) -> None:
     """Write ``dashboard.gitlab_hosts`` into this test's own ``config.json``.
@@ -293,6 +311,47 @@ class TestRepoRemotesAndGitLabHosts(unittest.TestCase):
                 A.parse_repo_ref(link, config={})
             self.assertIn("expected a repo URL on one of: github.com", str(ctx.exception))
             self.assertNotIn("GitLab", str(ctx.exception))
+
+
+class TestGitLabHostsComeFromTheSdk(unittest.TestCase):
+    """The listed GitLab hosts are the gateway's own read (SDK ``gitlab_hosts``).
+
+    They only pick a refusal's wording: without the SDK name, or with a list that
+    cannot be read, a listed self-managed host reads as any unknown host and only
+    gitlab.com is named GitLab. Nothing is admitted either way."""
+
+    def test_the_list_is_the_sdks(self):
+        from kiro_crew.apps import backend_sdk
+
+        self.assertIs(A._host.sdk("gitlab_hosts"), backend_sdk.gitlab_hosts)
+
+    def _without(self, replacement):
+        real = A._host.sdk
+        return mock.patch.object(
+            A._host, "sdk", lambda name: replacement if name == "gitlab_hosts" else real(name)
+        )
+
+    def _refusal(self, link):
+        with self.assertRaises(A.UnsupportedPlatform) as ctx:
+            A.parse_repo_ref(link, config={})
+        return str(ctx.exception)
+
+    def test_without_the_sdk_name_only_gitlab_com_is_named(self):
+        _list_gitlab_host("code.example.dev")
+        with self._without(None):
+            self.assertIn("expected a repo URL on one of", self._refusal(
+                "https://code.example.dev/grp/repo"))
+            self.assertIn("GitLab", self._refusal("https://gitlab.com/grp/repo"))
+
+    def test_an_unreadable_list_changes_only_the_wording(self):
+        def _unreadable():
+            raise OSError("config.json unreadable")
+
+        _list_gitlab_host("code.example.dev")
+        with self._without(_unreadable):
+            message = self._refusal("https://code.example.dev/grp/repo")
+        self.assertIn("expected a repo URL on one of", message)
+        self.assertNotIn("GitLab", message)
 
 
 class TestFailFast(unittest.TestCase):

@@ -34,6 +34,7 @@ import stat
 import sys
 import threading
 import time
+import unicodedata
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
@@ -45,18 +46,41 @@ else:  # pragma: no cover - run as a script (`<python> sage_lib/learning.py`) fr
         sys.path.insert(0, _APP_ROOT)
     from sage_lib import _host, store  # type: ignore[no-redef]
 
-# The gateway's lock helpers. The built-in imported them unguarded; without them
-# the consolidation lock refuses (``_platform_compat``) rather than run unlocked.
-platform_compat = _host.module("kiro_crew.platform_compat")
-# Reporting only (which character a refused name holds); "" names none.
-refused_slug_char = _host.attr("kiro_crew.slugs", "refused_slug_char") or (lambda typed: "")
+# The gateway's lock helpers, from the public backend SDK (``open_create_or_existing``
+# level 22, ``file_lock`` level 7). Without them the consolidation lock refuses
+# (``_lock_helpers``) rather than run unlocked.
+_open_create_or_existing = _host.sdk("open_create_or_existing")
+_file_lock = _host.sdk("file_lock")
+
+#: The characters a namespace name may hold, before its own pattern judges where.
+_SLUG_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789._-")
 
 
-def _platform_compat():
-    """The gateway's ``platform_compat``, or an ``OSError`` that refuses the lock."""
-    if platform_compat is None:
+def refused_slug_char(typed: str) -> str:
+    """The first character of *typed* a namespace name cannot hold, as the user typed it.
+
+    Reporting only: :func:`_is_valid_ns_name` decides whether the name is accepted,
+    and this answers "which character stopped it". Each character is judged by what
+    the normalizer makes of it (whitespace becomes ``-``, a letter counts by its
+    lowercase form), after NFC, so the answer is a character the user actually
+    typed. A control, format or combining character comes back as its code point
+    (``U+202E``), so the message that names it can be neither hidden nor reordered
+    by it. ``""`` means no single character is to blame.
+    """
+    for char in unicodedata.normalize("NFC", typed):
+        if char.isspace() or all(c in _SLUG_CHARS for c in char.lower()):
+            continue
+        if char.isprintable() and unicodedata.category(char)[0] != "M":
+            return char
+        return f"U+{ord(char):04X}"
+    return ""
+
+
+def _lock_helpers() -> tuple:
+    """The gateway's ``(open_create_or_existing, file_lock)``, or an ``OSError``."""
+    if _open_create_or_existing is None or _file_lock is None:
         raise OSError("the gateway's file lock helpers are unavailable")
-    return platform_compat
+    return _open_create_or_existing, _file_lock
 
 
 # Learning is mined ONLY from human-validated, ground-truth signals.
@@ -158,14 +182,14 @@ def _candidate_lock(root: Path | None, namespace: str | None):
         nofollow = getattr(os, "O_NOFOLLOW", 0)
         if not nofollow and lock_path.is_symlink():
             raise OSError(f"refusing to lock {lock_path}: symlink")
-        compat = _platform_compat()
-        fd = compat.open_create_or_existing(lock_path, os.O_RDWR | nofollow, 0o600)
+        open_creating, file_lock = _lock_helpers()
+        fd = open_creating(lock_path, os.O_RDWR | nofollow, 0o600)
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
                 raise OSError(
                     f"refusing to lock {lock_path}: not a lone regular file")
-            with compat.file_lock(fd, exclusive=True):
+            with file_lock(fd, exclusive=True):
                 yield
         finally:
             os.close(fd)

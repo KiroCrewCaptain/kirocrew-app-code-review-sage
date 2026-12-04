@@ -15,11 +15,14 @@ Two jobs:
    (``data/repos.json``) so the picker opens on the repos they care about instead
    of re-deriving from the feed on every visit.
 
-``gh`` resolution/validation and the spawn chokepoint are shared with every
-other gh surface via ``kiro_crew.github_runner`` (trusted-binary resolution +
-minimal env + SEL audit), so Sage accepts exactly the same ``gh`` installs and
-refuses a binary owned by another user, a world-writable one, or one inside
-the agent-writable project tree.
+Every ``gh`` call is run by the gateway (``ctx.github_cli``, App Kit level 32): it
+holds the argv to one of the commands this app declares in
+``permissions.githubCli`` and the owner approved, runs the trusted ``gh`` with
+the person's login under a minimal environment, writes the Security Event Log
+rows, and hands back only the exit code and the redacted output. The token never
+reaches this app. Every call names its host: a ``--hostname`` where the command
+takes one, else the ``pin_host`` the gateway checks against the operator's
+``dashboard.github_hosts``, else github.com.
 """
 from __future__ import annotations
 
@@ -32,10 +35,6 @@ from urllib.parse import quote
 
 from . import _host, adapters, store
 from .store import redact_text as pipeline_redact
-
-# The gateway's gh runner (trusted-binary resolution, audit, scrubbed env). Looked
-# up by name so a host without it loads this module; see the fallback at each use.
-github_runner = _host.module("kiro_crew.github_runner")
 
 GH_TIMEOUT_SEC = 45.0
 CONTRIB_WINDOW_DAYS = 30
@@ -82,55 +81,85 @@ class GhSetupError(GhError):
     instead of an error toast."""
 
 
-_GH_OVERRIDE_ENV = "KIROCREW_SAGE_GH"
+#: The host a ``gh`` call reaches when it names none: the gateway pins it, never
+#: the default ``gh`` would pick from its own login or an ambient ``GH_HOST``.
+DEFAULT_GH_HOST = _PUBLIC_GITHUB_HOST
 
-
-def gh_env() -> dict[str, str]:
-    """A minimal environment for ``gh``: the platform's safe-key base plus gh's
-    own auth + network/TLS vars when set — never the gateway's full environment.
-    Owned by the shared hardened runner so every gh surface stays in lockstep."""
-    if github_runner is None:  # pragma: no cover - standalone fallback
-        raise RuntimeError("gh_env requires the Kiro Crew runtime")
-    return github_runner.gh_env()
-
-
-def gh_bin() -> str:
-    """Absolute path to an acceptable ``gh``, resolved and cached by the shared
-    hardened runner (``github_runner.resolve_gh``).
-
-    Set ``KIROCREW_SAGE_GH`` to an absolute path to override (still validated).
-    Raises :class:`GhSetupError` when no acceptable executable is found."""
-    if github_runner is None:  # pragma: no cover - standalone fallback
-        raise RuntimeError("gh_bin requires the Kiro Crew runtime")
-    try:
-        return github_runner.resolve_gh(override_env=_GH_OVERRIDE_ENV)
-    except github_runner.SetupError as exc:
-        raise GhSetupError(str(exc)) from exc
+#: Refusals the person can clear: the app is off, the owner has not approved the
+#: command yet, or the operator has not listed the host. Anything else the gateway
+#: refuses is this app's own mistake.
+_SETUP_REFUSALS = {
+    "not_declared": "this Kiro Crew does not run gh for this app",
+    "not_enabled": "the app is not enabled",
+    "command_not_approved": "the owner has not approved this gh command on the app's page yet",
+    "host_not_allowed": (
+        "the GitHub host is not in Kiro Crew's dashboard.github_hosts, so the "
+        "gateway runs no gh against it"
+    ),
+}
 
 
 def default_gh_host() -> str:
-    """The host targeted by ``gh api`` calls that omit ``--hostname``.
+    """The host a ``gh api`` call that omits ``--hostname`` reaches: github.com.
 
-    GitHub CLI defaults those calls to github.com unless ``GH_HOST`` selects a
-    different authenticated instance. Discovery rows carry that host so pinning
-    one later does not lose which API produced it.
+    The gateway pins every call's host (``ctx.github_cli``), so discovery rows carry
+    it and pinning one later does not lose which API produced it.
     """
-    host = str(gh_env().get("GH_HOST") or _PUBLIC_GITHUB_HOST)
-    return adapters.canonical_host(host)
+    return DEFAULT_GH_HOST
 
 
-def _run_gh(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess:
-    """Route a resolved-gh argv through the shared spawn chokepoint
-    (``github_runner.run_gh``): minimal env plus an SEL audit event on success,
-    failure, and timeout. Transparent to this module's error mapping —
-    ``FileNotFoundError`` and ``subprocess.TimeoutExpired`` propagate."""
-    if github_runner is None:  # pragma: no cover - standalone fallback
-        raise RuntimeError("gh execution requires the Kiro Crew runtime")
-    try:
-        return github_runner.run_gh(argv, timeout=timeout, audit_caller="core:code-review-sage")
-    except github_runner.SetupError as exc:
-        # Audit-or-deny refusal (SEL unavailable) — transient, retryable.
-        raise GhError(str(exc)) from exc
+def _github_cli():
+    """The bound context's ``ctx.github_cli``; :class:`GhSetupError` without one."""
+    cli = _host.seam("github_cli")
+    if not callable(getattr(cli, "run", None)):
+        raise GhSetupError(
+            "this Kiro Crew runs no gh for this app: it needs App Kit level "
+            f"{_host.REQUIRED_SDK_LEVEL} or later"
+        )
+    return cli
+
+
+def _run_gh(args: list[str], *, timeout: float, input_text: str | None = None,
+            pin_host: str = "") -> subprocess.CompletedProcess:
+    """Run ``gh <args>`` through the gateway (``ctx.github_cli.run``).
+
+    *args* is the argv after ``gh``. Answers a ``CompletedProcess`` for a call that
+    ran to an exit code. A refusal the person can clear raises
+    :class:`GhSetupError`, any other refusal :class:`GhError`; a missing ``gh``
+    raises ``FileNotFoundError`` and a timeout ``subprocess.TimeoutExpired``, which
+    each caller maps to its own wording. Blocking: callers on the event loop
+    offload it.
+    """
+    result = _github_cli().run(
+        list(args), timeout=timeout, input_text=input_text, pin_host=pin_host
+    )
+    refused = str(getattr(result, "refused", "") or "")
+    error = str(getattr(result, "error", "") or "")
+    # The declared command the gateway matched (``POST repos/{owner}/...``) names what
+    # the owner approves; an argv it matched to none is named by its first words.
+    label = str(getattr(result, "command", "") or "") or "gh " + " ".join(args[:2])
+    if refused:
+        if refused in _SETUP_REFUSALS:
+            raise GhSetupError(f"`{label}`: {_SETUP_REFUSALS[refused]}")
+        raise GhError(f"the gateway refused `{label}` ({refused})")
+    if error == "gh_unavailable":
+        raise FileNotFoundError("the `gh` CLI is not installed on this host")
+    if error == "timeout":
+        raise subprocess.TimeoutExpired(["gh", *args[:2]], timeout)
+    if error:
+        raise GhError(f"`{label}` could not run ({error})")
+    return subprocess.CompletedProcess(
+        ["gh", *args],
+        int(getattr(result, "returncode", -1)),
+        stdout=str(getattr(result, "stdout", "") or ""),
+        stderr=str(getattr(result, "stderr", "") or ""),
+    )
+
+
+def _host_flag(host: str | None) -> str:
+    """The host a caller named, as ``--hostname`` takes it ("" for none)."""
+    h = (host or "").strip().lower()
+    return "github.com" if h == "www.github.com" else h
 
 
 def run_gh_json(path: str, jq: str | None = None, *,
@@ -144,15 +173,13 @@ def run_gh_json(path: str, jq: str | None = None, *,
     ``gh`` CLI's configured default host (``GH_HOST`` / ``gh auth``): a public
     PR must not be read from an enterprise instance and vice versa. Callers
     derive the host from a URL that already passed the adapters'
-    parsed-hostname allowlist; with no ``host`` the call targets whatever
-    instance the user's ``gh`` is set up for (dashboard browsing calls). With
+    parsed-hostname allowlist; with no ``host`` the gateway runs the call against
+    github.com (dashboard browsing calls). With
     ``jq`` the output is JSONL (one object per line); each unparseable line is
     skipped, but output that is entirely unparseable raises rather than
     masquerading as an empty result."""
-    argv = [gh_bin(), "api", path]
-    h = (host or "").strip().lower()
-    if h == "www.github.com":
-        h = "github.com"
+    argv = ["api", path]
+    h = _host_flag(host)
     if h:
         argv += ["--hostname", h]
     if paginate:
@@ -199,6 +226,58 @@ def run_gh_json(path: str, jq: str | None = None, *,
     return out
 
 
+def _write(args: list[str], what: str, *, host: str, timeout: float,
+           input_text: str | None = None) -> str:
+    """Run one ``gh api`` write; its stdout, or :class:`GhError` naming *what* failed."""
+    try:
+        proc = _run_gh(args, timeout=timeout, input_text=input_text, pin_host=_host_flag(host))
+    except FileNotFoundError as exc:
+        raise GhSetupError("the `gh` CLI is not installed on this host") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise GhError(f"{what} timed out") from exc
+    if proc.returncode != 0:
+        tail = " ".join((proc.stderr or "").strip().splitlines()[-3:])
+        if "auth login" in tail or "not logged" in tail.lower():
+            raise GhSetupError(f"`gh` is not authenticated: {tail}")
+        raise GhError(f"{what} failed (exit {proc.returncode}): {tail}")
+    return proc.stdout or ""
+
+
+def delete_pending_review(host: str, owner: str, repo: str, number: str | int,
+                          review_id: str | int, *, timeout: float = GH_TIMEOUT_SEC) -> None:
+    """Delete one PENDING review on a pull request (``DELETE .../reviews/{id}``).
+
+    GitHub deletes only a review that is still pending and the caller's own; a
+    submitted one answers 422, which raises here. The caller picks which review:
+    only this app's own stale draft (``pipeline.DRAFT_MARKER``).
+    """
+    path = f"repos/{owner}/{repo}/pulls/{number}/reviews/{int(review_id)}"
+    _write(["api", "--method", "DELETE", path], "deleting the stale draft review",
+           host=host, timeout=timeout)
+
+
+def create_pending_review(host: str, owner: str, repo: str, number: str | int,
+                          payload: dict, *, timeout: float = GH_TIMEOUT_SEC) -> dict:
+    """Create ONE pending review from *payload* on stdin (``POST .../reviews``).
+
+    *payload* carries no ``event`` key, so GitHub creates the review PENDING: it is
+    not submitted, and only a person submits it. Refuses a payload that names one,
+    before anything is sent. Answers the created review as GitHub returned it
+    (``{}`` when its answer does not parse).
+    """
+    if "event" in payload:
+        raise GhError("refusing to post a review that names an event: a draft is never submitted")
+    path = f"repos/{owner}/{repo}/pulls/{number}/reviews"
+    out = _write(["api", "--method", "POST", path, "--input", "-"],
+                 "creating the draft review", host=host, timeout=timeout,
+                 input_text=json.dumps(payload))
+    try:
+        created = json.loads(out) if out.strip() else {}
+    except json.JSONDecodeError:
+        return {}
+    return created if isinstance(created, dict) else {}
+
+
 def current_login(*, timeout: float = GH_TIMEOUT_SEC) -> str | None:
     """The authenticated ``gh`` login, or None when it can't be determined.
 
@@ -206,7 +285,7 @@ def current_login(*, timeout: float = GH_TIMEOUT_SEC) -> str | None:
     ``run_gh_json``: ``--jq .login`` emits a BARE STRING, which the JSONL dict
     parser cannot represent. Raises :class:`GhSetupError` when ``gh`` itself is
     unusable, because "no login" and "no gh" need different UI treatment."""
-    argv = [gh_bin(), "api", "user", "--jq", ".login"]
+    argv = ["api", "user", "--jq", ".login"]
     try:
         proc = _run_gh(argv, timeout=timeout)
     except FileNotFoundError as exc:
@@ -340,7 +419,7 @@ def list_review_requested(*, timeout: float = GH_TIMEOUT_SEC) -> tuple[list[dict
     the repo PR list's row shape. Search results carry no head SHA, so a row is
     never marked reviewed. Returns ``(rows, truncated)``: one row past the cap is
     fetched, so ``truncated`` means requests really were left out."""
-    argv = [gh_bin(), "search", "prs", "--review-requested=@me", "--state=open",
+    argv = ["search", "prs", "--review-requested=@me", "--state=open",
             "--sort=updated", "--json", _QUEUE_FIELDS, "--limit", str(_QUEUE_LIMIT + 1)]
     try:
         proc = _run_gh(argv, timeout=timeout)
@@ -348,7 +427,7 @@ def list_review_requested(*, timeout: float = GH_TIMEOUT_SEC) -> tuple[list[dict
         raise GhSetupError("the `gh` CLI is not installed on this host") from exc
     except subprocess.TimeoutExpired as exc:
         raise GhError("`gh search prs` timed out") from exc
-    except OSError as exc:  # e.g. a resolved gh that has since lost its exec bit
+    except OSError as exc:  # the gateway could not start gh
         raise GhError("`gh search prs` could not start") from exc
     if proc.returncode != 0:
         tail = " ".join((proc.stderr or "").strip().splitlines()[-3:])
