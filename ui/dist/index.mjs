@@ -4406,7 +4406,7 @@ function designFacets(value) {
 	const s = value.trim();
 	const lines = s.split("\n").map((l) => l.replace(/^[\s\-•]+/, "").trim()).filter(Boolean);
 	if (lines.length <= 1 && s.length > 160) return {
-		lines: (s.match(/(?:[^.!?]|[.!?](?=\S))+[.!?]*/g) ?? []).map((seg) => seg.trim()).filter(Boolean),
+		lines: (s.match(/(?:[^.!?。！？।॥؟۔]|[.!?](?=\S))+[.!?。！？।॥؟۔]*/g) ?? []).map((seg) => seg.trim()).filter(Boolean),
 		labeled: false
 	};
 	return {

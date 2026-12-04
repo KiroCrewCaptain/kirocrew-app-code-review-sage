@@ -501,6 +501,17 @@ def _finding_html(f: dict) -> str:
     )
 
 
+#: The marks that end a sentence. A Latin mark ends a sentence only before
+#: whitespace, which keeps "3.5" whole. The CJK 。！？, the Devanagari and Bengali
+#: danda ।॥, the Arabic question mark ؟ and the Urdu full stop ۔ never occur inside
+#: a word, so they end a sentence with or without a following space.
+_LATIN_SENTENCE_ENDS = ".!?"
+_SPACELESS_SENTENCE_ENDS = "。！？।॥؟۔"
+_SENTENCE_END = re.compile(
+    rf"(?<=[{re.escape(_LATIN_SENTENCE_ENDS)}])\s+|(?<=[{_SPACELESS_SENTENCE_ENDS}])\s*"
+)
+
+
 def _design_facets(val: object) -> tuple[list[str], bool]:
     """Split a design-section value into scannable lines, and report WHICH split
     produced them.
@@ -519,7 +530,7 @@ def _design_facets(val: object) -> tuple[list[str], bool]:
     s = pipeline._redact(str(val)).strip()
     parts = [p.strip(" \t-•") for p in s.splitlines() if p.strip()]
     if len(parts) <= 1 and len(s) > 160:
-        sentences = [seg.strip() for seg in re.split(r"(?<=[.!?])\s+", s) if seg.strip()]
+        sentences = [seg.strip() for seg in _SENTENCE_END.split(s) if seg.strip()]
         return sentences, False
     return (parts or ([s] if s else [])), True
 

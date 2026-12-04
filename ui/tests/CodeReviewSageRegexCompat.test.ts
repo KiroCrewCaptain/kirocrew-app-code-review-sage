@@ -27,7 +27,7 @@ describe('ReportView browser compatibility', () => {
     // the guard fail on any correction to it, which is how the token-splitting bug
     // survived a round of review. Lookahead is safe in every target we ship to --
     // only lookbehind is the Safari 16.4 hazard, and the scan above covers that.
-    const splitter = /(?:[^.!?]|[.!?](?=\S))+[.!?]*/g
+    const splitter = /(?:[^.!?。！？।॥؟۔]|[.!?](?=\S))+[.!?。！？।॥؟۔]*/g
     const split = (value: string) =>
       (value.match(splitter) ?? []).map((seg) => seg.trim()).filter(Boolean)
 
@@ -45,5 +45,14 @@ describe('ReportView browser compatibility', () => {
 
     // An ellipsis is one token, not three empty fragments.
     expect(split('Wait... what?')).toEqual(['Wait...', 'what?'])
+
+    // A non-Latin mark ends a sentence with or without a following space.
+    expect(split('設計は妥当です。テストが足りません。')).toEqual([
+      '設計は妥当です。', 'テストが足りません。',
+    ])
+    expect(split('डिज़ाइन ठीक है। परीक्षण कम हैं।')).toEqual([
+      'डिज़ाइन ठीक है।', 'परीक्षण कम हैं।',
+    ])
+    expect(split('هل هذا صحيح؟ نعم۔')).toEqual(['هل هذا صحيح؟', 'نعم۔'])
   })
 })
