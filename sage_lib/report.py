@@ -762,7 +762,7 @@ def _safe_slug(value: object) -> str | None:
 
     `index.json` is worker-writable and its slug is turned into a dashboard share
     link, so the value is screened against the artifact store's own grammar
-    (`artifacts._SLUG_RE`, which is what blocks path traversal there) instead of
+    (`artifact_store.rules._SLUG_RE`, which is what blocks path traversal there) instead of
     being trusted or merely redacted. Anything that is not a slug cannot name a
     real artifact, so dropping it loses nothing.
     """
@@ -851,7 +851,7 @@ def read_report(root: Path | None = None, run_id: str | None = None) -> dict | N
         # store's OWN slug grammar rather than merely redacted: a value that is
         # not a slug cannot be a valid artifact reference, so returning None is
         # both safer and truer than passing arbitrary text through. Reusing
-        # `artifacts._SLUG_RE` keeps one definition of what a slug is.
+        # `artifact_store.rules._SLUG_RE` keeps one definition of what a slug is.
         "report_slug": _safe_slug(idx.get("report_slug")),
     }
 
