@@ -29,15 +29,15 @@ else:  # pragma: no cover - run as a script (`<python> sage_lib/report.py`) from
         sys.path.insert(0, _APP_ROOT)
     from sage_lib import _host, pipeline, results, store  # type: ignore[no-redef]
 
-#: The artifact store's slug grammar, the gateway's own when it exports one. The
-#: restatement is the same pattern (``tests/test_host_seams.py`` pins the two
-#: equal), so a host without the name is never MORE permissive.
-_SLUG_RE = _host.attr("kiro_crew.artifacts", "_SLUG_RE") or re.compile(
-    r"^[a-z0-9](?:[a-z0-9-]{0,78}[a-z0-9])?\Z")
+#: The artifact store's slug grammar, restated: lowercase letters, digits and
+#: hyphens, at most 80, never starting or ending with a hyphen.
+#: ``tests/test_host_seams.py`` pins it equal to the gateway's own, so this copy is
+#: never MORE permissive than the store that refuses a slug outside it.
+_SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,78}[a-z0-9])?\Z")
 
-# Guarded reader, mirroring results.py's optional import: present in the
-# runtime, absent when the app is driven standalone outside it.
-hooks = _host.module("kiro_crew.hooks")
+# The gateway's no-follow read (SDK level 7), as in results.py: without it a read
+# is refused rather than allowed to follow a planted link.
+read_bytes_nofollow = _host.sdk("read_bytes_nofollow")
 
 _RISK_W = {"low": 0, "medium": 35, "high": 60}
 _BLAST_W = {"SMALL": 0, "MEDIUM": 25, "LARGE": 40}
@@ -52,12 +52,11 @@ _REDACT_MAX_DEPTH = 6
 # write reach three local artifacts this module produces -- focus-report.html,
 # rows.json and report.json -- with nothing between `build_report` and the file, so
 # the scrub happens here. Per untrusted-LLM-output guidance ("should not be trusted
-# at all") plus the security-controls guideline (scan with redact_exfiltration_urls
-# AND redact_credentials before any external surface). `read_report` redacts AGAIN on
-# the way out, because the reports dir is writable by that worker, and the
-# artifact-archive path redacts too. ``pipeline._redact`` is a no-op when the
-# redaction lib is unavailable (standalone), so these calls are safe to make
-# everywhere.
+# at all") plus the security-controls guideline (scan for credentials and
+# exfiltration URLs before any external surface). `read_report` redacts AGAIN on the
+# way out, and the artifact-archive path redacts too. ``pipeline._redact`` withholds
+# the text when the gateway's redaction pass is unavailable, so these calls are safe
+# to make everywhere.
 def _redact_deep(value: object, skip: frozenset[str] = frozenset(),
                  _depth: int = 0) -> object:
     """Redact every string inside `value` -- keys and values, at any depth --
@@ -910,17 +909,20 @@ def read_within_reports(path: Path, root: Path | None = None,
     symlink. The WRITES not following a plant is not enough on its own: an
     unguarded read of a link at `focus-report.html` or `index.json` pointing at a
     credential file follows it, and its contents flow onward into a dashboard
-    artifact or a rendered report. `hooks.safe_read_file_bytes_nolink`
+    artifact or a rendered report. The gateway's no-follow read
     opens with O_NOFOLLOW and validates the inode it actually read, and pinning
     `within_root` to the reports dir also rejects a path that escapes it.
-    Returns None when the file is missing, planted, or not valid UTF-8; every
-    caller already treats None as "no report".
+    Returns None when the file is missing, planted, over the gateway's read cap, or
+    not valid UTF-8; every caller already treats None as "no report".
     """
     rd = reports_dir(root, run_id)
-    if hooks is None:  # pragma: no cover - a host without the link-safe reader
+    if read_bytes_nofollow is None:  # pragma: no cover - a host without the no-follow read
         raw: bytes | None = None  # refuse rather than follow a planted link
     else:
-        raw = hooks.safe_read_file_bytes_nolink(str(path), str(rd))
+        try:
+            raw = read_bytes_nofollow(str(path), within_root=str(rd))
+        except store.TOO_LARGE:
+            raw = None
     if raw is None:
         return None
     try:

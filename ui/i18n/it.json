@@ -439,6 +439,8 @@
       },
       "lib": {
         "format": {
+          "cause_engine_kiro_cli": "Il revisore non è partito: Code Review Sage non può revisionare con Kiro CLI. Kiro CLI legge i file senza chiedere, quindi lì una revisione non può essere limitata alla propria cartella. Le revisioni girano su KAS, il motore predefinito di Kiro Crew: imposta il backend dell'agente (agent.acp_backend) su kas, oppure rimuovi l'impostazione, poi riavvia la revisione.",
+          "cause_engine_unsupported": "Il revisore non è partito: Code Review Sage non può ancora revisionare con questo motore. Le revisioni girano su KAS, il motore predefinito di Kiro Crew: imposta il backend dell'agente (agent.acp_backend) su kas, oppure rimuovi l'impostazione, poi riavvia la revisione.",
           "cause_no_agent_cli": "Il revisore non è mai partito — su questo host non è stato trovato alcun eseguibile kiro-cli. Installalo, o aggiungilo a PATH.",
           "cause_no_record": "Il revisore ha finito ma non ha registrato alcun rilievo.",
           "cause_record_incomplete": "Il revisore ha scritto un record di rilievi ma si è fermato prima di completare la revisione.",

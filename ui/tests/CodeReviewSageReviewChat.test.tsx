@@ -227,6 +227,33 @@ describe('ReviewChat', () => {
       .toBeLessThan(openChat.mock.invocationCallOrder[0])
   })
 
+  it('carries the resume id the gateway readied into the create', async () => {
+    // The backend readies the chat through `ctx.chat_launch.prepare(key, resume=)`
+    // and answers the gateway's record id; the create is the one step that seeds
+    // the new chat from it.
+    chatState.mockResolvedValue(state())
+    followupStart.mockResolvedValue({
+      ok: true,
+      slot_key: 'sage-followup-abc123def456',
+      agent: 'code-review-sage-reviewer',
+      folder_id: 'fold1',
+      title: 'followup-pr#42-fix the thing',
+      resume: '0123456789abcdef0123456789abcdef',
+    })
+    await expand()
+    fireEvent.click(await screen.findByRole('button',
+      { name: /open a follow-up session/i }))
+    await waitFor(() => expect(createChat).toHaveBeenCalled())
+    expect(createChat.mock.calls[0][0]).toEqual({
+      slotKey: 'sage-followup-abc123def456',
+      agent: 'code-review-sage-reviewer',
+      memoryMode: 'persistent',
+      title: 'followup-pr#42-fix the thing',
+      folderId: 'fold1',
+      resume: '0123456789abcdef0123456789abcdef',
+    })
+  })
+
   it('opens the key the create answers', async () => {
     chatState.mockResolvedValue(state())
     followupStart.mockResolvedValue({

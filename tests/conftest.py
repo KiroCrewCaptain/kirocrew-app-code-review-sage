@@ -12,7 +12,11 @@
   again per test, so no test reads or writes the operator's real ``~/.kiro``.
 * Every test runs with a context bound the way ``register_routes`` binds the
   gateway's: the host's own ``AppContext`` (its real owner gate and audit sink)
-  for ``code-review-sage``, with a data directory under the test's home.
+  for ``code-review-sage``, with a data directory under the test's home. A test
+  that needs a seam the gateway would hand (``ctx.github_cli``, ``ctx.turns``,
+  ``ctx.chat_launch``) binds one of ``tests/host_seam_fakes.py``'s stand-ins.
+* A review's work dir is prepared without asking GitHub (``workspace.prepare`` is
+  stood in) unless the test is marked ``real_workspace``.
 """
 
 from __future__ import annotations
@@ -57,17 +61,26 @@ def _isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 @pytest.fixture(autouse=True)
-def _mute_shared_runner_audit(monkeypatch: pytest.MonkeyPatch):
-    """No test in this suite may write a real SEL log through the gh runner.
+def _prepared_without_github(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
+    """A review's work dir is prepared without asking GitHub, unless a test opts out.
 
-    ``discovery.run_gh_json`` / ``current_login`` / ``pipeline.list_open_prs``
-    route through the host's ``github_runner.run_gh``, which emits a SEL event per
-    spawn. The audit is not under test here (Kiro Crew's own suite covers it), so
-    the emitter itself is muted.
+    ``run_review`` builds each change's work dir before its dispatch, and the real
+    ``workspace.prepare`` fetches the pull request through ``ctx.github_cli``. A test
+    about the driver's own flow has no pull request to fetch, so this stands in: an
+    empty work dir where the real one goes, and an empty bundle. A test of the work
+    dir itself marks itself ``real_workspace``.
     """
-    from kiro_crew import github_runner
+    if request.node.get_closest_marker("real_workspace"):
+        yield
+        return
+    from code_review_sage.sage_lib import store, workspace
 
-    monkeypatch.setattr(github_runner, "_audit_run", lambda *a, **k: None)
+    def _prepare(link, change_id, *, run_id=None, root=None, payload=None):
+        directory = workspace.work_dir(run_id, change_id, root)
+        store.mkdir_refusing_links(directory)
+        return directory, {"change_id": change_id, "link": link, "target": {}}
+
+    monkeypatch.setattr(workspace, "prepare", _prepare)
     yield
 
 

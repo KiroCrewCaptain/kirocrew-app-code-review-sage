@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
-"""Follow-up sessions — keeping a review RESUMABLE rather than resident.
+"""Follow-up sessions: keeping a review RESUMABLE through the gateway's own record.
 
-A review's reasoning is only in its session, so the session's transcript is kept
-and a follow-up resumes it as an ordinary chat session. These tests pin the parts
-that make that safe rather than merely working:
+A review's reasoning is only in its session, so the gateway keeps the review turn's
+transcript as this app's own (``keep_transcript=True``) and answers a record id; a
+follow-up resumes it as the person's chat. These tests pin the parts that make that
+safe rather than merely working:
 
-  * a review is only recorded as resumable when its turn ended healthy, and the
-    transcript is marked to survive teardown BEFORE the record names it;
-  * nothing is offered when the transcript is gone — a session resumed from
-    nothing answers confidently with no idea what was reviewed;
-  * a session id and a change id both land in filesystem paths, and the reviewer
-    can write into this directory itself, so both ends are hostile input;
-  * aging out a transcript cannot delete one a follow-up conversation is still
-    appending to.
+  * the app keeps only the gateway's record id, of a bounded shape, and a pointer of
+    any other shape (a planted one, or a kiro-cli session id the built-in kept) is
+    never offered;
+  * an offer older than the gateway's record lifetime is not offered, and pruning
+    removes only the app's own pointer;
+  * a change id lands in a filesystem path, and the directories above it can be
+    planted, so a link or junction anywhere on that chain is refused;
+  * a review discussed before follow-ups became sessions keeps its history readable,
+    scrubbed and through the no-follow read.
 """
-import asyncio
+
 import json
 import os
 import shutil
@@ -22,72 +24,28 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 
 from code_review_sage.sage_lib import followup as FU  # noqa: N812
-from code_review_sage.sage_lib import review_pool as RP  # noqa: N812
 from code_review_sage.sage_lib import store
 
 from kiro_crew import platform_compat
 from tests.fixtures import SYMLINKS_OK
 from kiro_crew.testing.links import make_dir_link as _make_dir_link
 
-
-def _ev(kind, **over):
-    base = {"kind": kind, "text": "", "title": "", "stop_reason": "end_turn"}
-    base.update(over)
-    return SimpleNamespace(**base)
+_RID = "0123456789abcdef0123456789abcdef"
 
 
-class FakeHandle:
-    """Stands in for AcpSessionHandle.
-
-    Carries ``session_id`` and accepts ``keep_transcript`` because those two are
-    the whole mechanism: the real class reads the flag in ``destroy()`` to decide
-    whether to unlink the transcript this feature depends on.
-    """
-
-    def __init__(self, session_id="sid-1", scripts=None):
-        self.session_id = session_id
-        self.keep_transcript = False
-        self.scripts = list(scripts or [])
-        self.destroyed = 0
-
-    def prompt(self, message, timeout=0):
-        events = self.scripts.pop(0) if self.scripts else [_ev("complete")]
-
-        async def _gen():
-            for e in events:
-                yield e
-
-        return _gen()
-
-    async def destroy(self):
-        self.destroyed += 1
-
-
-class _SessionsDirCase(unittest.TestCase):
-    """Points kiro-cli's sessions dir at a temp dir and lays out one run."""
+class _RunCase(unittest.TestCase):
+    """Lays out one run under a temp data directory."""
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name) / "data"
-        self.sessions = Path(self._tmp.name) / "sessions"
-        self.sessions.mkdir(parents=True)
         store.ensure_layout(self.root)
         store.ensure_run_layout("run1", self.root)
-        self._real_sessions_dir = FU.kiro_sessions_dir
-        FU.kiro_sessions_dir = lambda: self.sessions
 
     def tearDown(self):
-        FU.kiro_sessions_dir = self._real_sessions_dir
         self._tmp.cleanup()
-
-    def _transcript(self, sid="sid-1") -> Path:
-        path = self.sessions / f"{sid}.json"
-        path.write_text('{"conversation": []}', encoding="utf-8")
-        (self.sessions / f"{sid}.jsonl").write_text("{}\n", encoding="utf-8")
-        return path
 
 
 class IdentityTests(unittest.TestCase):
@@ -120,105 +78,70 @@ class IdentityTests(unittest.TestCase):
         self.assertEqual(len(long), FU.TITLE_MAX)
 
 
-class SessionFileTests(_SessionsDirCase):
-    """A session id reaches this module from a file the reviewer can write."""
-
-    def test_a_traversing_id_is_refused_not_sanitized(self):
-        """A "cleaned" id would name a DIFFERENT session's transcript, so the id
-        is rejected outright."""
-        for bad in ("../../etc/passwd", "..", "/abs/path", "", "a" * 200,
-                    "-leading-dash", "with space", "sub/dir"):
-            self.assertIsNone(FU.session_file(bad), bad)
-
-    def test_a_plain_id_resolves_inside_the_sessions_dir(self):
-        path = FU.session_file("sid-1")
-        self.assertIsNotNone(path)
-        assert path is not None
-        self.assertEqual(path.parent, self.sessions.resolve())
-        self.assertEqual(path.name, "sid-1.json")
-
-
-class DescriptorTests(_SessionsDirCase):
-    """What a follow-up needs to resume, and what must never be recorded."""
+class ResumePointerTests(_RunCase):
+    """The app keeps the gateway's record id beside the run, and nothing more."""
 
     def test_roundtrip(self):
-        self._transcript()
-        self.assertTrue(FU.write_descriptor(
-            "run1", "gh:o/r/1", sid="sid-1", agent="reviewer",
-            cwd="/work", root=self.root))
-        got = FU.read_descriptor("run1", "gh:o/r/1", self.root)
-        self.assertEqual(got, {"sid": "sid-1", "agent": "reviewer",
-                               "cwd": "/work", "provider": "acp",
-                               "created_at": got["created_at"]})
-        self.assertGreater(got["created_at"], 0)
+        self.assertTrue(FU.write_resume("run1", "c1", resume=_RID, agent="code-review-sage-reviewer",
+                                        root=self.root))
+        desc = FU.read_resume("run1", "c1", self.root)
+        self.assertEqual(desc["resume"], _RID)
+        self.assertEqual(desc["agent"], "code-review-sage-reviewer")
+        self.assertFalse(desc["opened"])
+        self.assertTrue(FU.mark_opened("run1", "c1", self.root))
+        self.assertTrue(FU.read_resume("run1", "c1", self.root)["opened"])
 
-    def test_an_unusable_session_id_is_never_recorded(self):
-        self.assertFalse(FU.write_descriptor(
-            "run1", "c1", sid="../../elsewhere", root=self.root))
-        self.assertIsNone(FU.read_descriptor("run1", "c1", self.root))
+    def test_an_id_of_another_shape_is_never_recorded(self):
+        for bad in ("", "../../etc", "a" * 200, "has space", 7):
+            with self.subTest(bad=bad):
+                self.assertFalse(FU.write_resume("run1", "c1", resume=bad, root=self.root))
+        self.assertIsNone(FU.read_resume("run1", "c1", self.root))
 
     def test_recording_will_not_resurrect_a_deleted_run(self):
-        """A review whose run was deleted mid-flight must not recreate the
-        directory that deletion just removed."""
-        self._transcript()
         shutil.rmtree(store.run_dir("run1", self.root))
-        self.assertFalse(FU.write_descriptor(
-            "run1", "c1", sid="sid-1", root=self.root))
+        self.assertFalse(FU.write_resume("run1", "c1", resume=_RID, root=self.root))
         self.assertFalse(store.run_dir("run1", self.root).exists())
 
-    def test_a_planted_descriptor_is_rejected_not_trusted(self):
-        """The reviewer has shell and this path is predictable, so the file may be
-        its own writing."""
-        path = FU.descriptor_path("run1", "c1", self.root)
+    def test_a_planted_or_legacy_pointer_is_not_offered(self):
+        path = FU.resume_path("run1", "c1", self.root)
         path.parent.mkdir(parents=True, exist_ok=True)
-        for planted in ("not json", '"a string"', "[]", "{}",
-                        '{"sid": 5}', '{"sid": "../../etc/passwd"}'):
-            path.write_text(planted, encoding="utf-8")
-            self.assertIsNone(
-                FU.read_descriptor("run1", "c1", self.root), planted)
+        # The built-in's descriptor named a kiro-cli session, which no gateway record is.
+        path.write_text(json.dumps({"sid": "sid-1", "agent": "kirocrew"}), encoding="utf-8")
+        self.assertIsNone(FU.read_resume("run1", "c1", self.root))
+        path.write_text(json.dumps({"resume": "../escape"}), encoding="utf-8")
+        self.assertIsNone(FU.read_resume("run1", "c1", self.root))
+        path.write_text("[not an object]", encoding="utf-8")
+        self.assertIsNone(FU.read_resume("run1", "c1", self.root))
 
     def test_wrongly_typed_fields_are_coerced(self):
-        self._transcript()
-        path = FU.descriptor_path("run1", "c1", self.root)
+        path = FU.resume_path("run1", "c1", self.root)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            '{"sid": "sid-1", "agent": 7, "cwd": null, "provider": "",'
-            ' "created_at": "soon"}', encoding="utf-8")
-        got = FU.read_descriptor("run1", "c1", self.root)
-        assert got is not None
-        self.assertEqual(got["agent"], "")
-        self.assertEqual(got["cwd"], "")
-        # An empty provider would be read as a switch away from kiro and the
-        # session id discarded, so it defaults rather than staying blank.
-        self.assertEqual(got["provider"], "acp")
-        self.assertEqual(got["created_at"], 0.0)
+        path.write_text(json.dumps({"resume": _RID, "agent": 5, "created_at": "soon",
+                                    "opened": "yes"}), encoding="utf-8")
+        desc = FU.read_resume("run1", "c1", self.root)
+        self.assertEqual((desc["agent"], desc["created_at"], desc["opened"]), ("", 0.0, False))
 
     @unittest.skipUnless(SYMLINKS_OK, "platform forbids unprivileged symlinks")
     def test_a_planted_symlink_is_not_followed_on_read(self):
         victim = Path(self._tmp.name) / "victim.json"
-        victim.write_text('{"sid": "sid-1"}', encoding="utf-8")
-        self._transcript()
-        path = FU.descriptor_path("run1", "c1", self.root)
+        victim.write_text(json.dumps({"resume": _RID}), encoding="utf-8")
+        path = FU.resume_path("run1", "c1", self.root)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.symlink_to(victim)
-        self.assertIsNone(FU.read_descriptor("run1", "c1", self.root))
+        self.assertIsNone(FU.read_resume("run1", "c1", self.root))
 
     @unittest.skipUnless(SYMLINKS_OK, "platform forbids unprivileged symlinks")
     def test_a_planted_temp_symlink_is_not_written_through(self):
-        """A predictable temp name could be pre-linked at the app's own config;
-        the write uses an O_EXCL random name instead."""
         victim = Path(self._tmp.name) / "victim.json"
         victim.write_text("untouched", encoding="utf-8")
-        self._transcript()
-        path = FU.descriptor_path("run1", "c1", self.root)
+        path = FU.resume_path("run1", "c1", self.root)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.with_suffix(".json.tmp").symlink_to(victim)
-        self.assertTrue(FU.write_descriptor(
-            "run1", "c1", sid="sid-1", root=self.root))
+        self.assertTrue(FU.write_resume("run1", "c1", resume=_RID, root=self.root))
         self.assertEqual(victim.read_text(encoding="utf-8"), "untouched")
 
 
-class LinkedDirectoryTests(_SessionsDirCase):
+class LinkedDirectoryTests(_RunCase):
     """Guarding the FILE is not enough — the directories above it are plantable."""
 
     @unittest.skipUnless(SYMLINKS_OK, "platform forbids unprivileged symlinks")
@@ -226,11 +149,9 @@ class LinkedDirectoryTests(_SessionsDirCase):
         outside = Path(self._tmp.name) / "elsewhere"
         outside.mkdir()
         (store.run_dir("run1", self.root) / "chat").symlink_to(outside)
-        self._transcript()
-        self.assertFalse(FU.write_descriptor(
-            "run1", "c1", sid="sid-1", root=self.root))
+        self.assertFalse(FU.write_resume("run1", "c1", resume=_RID, root=self.root))
         self.assertEqual(list(outside.iterdir()), [])
-        self.assertIsNone(FU.read_descriptor("run1", "c1", self.root))
+        self.assertIsNone(FU.read_resume("run1", "c1", self.root))
 
     @unittest.skipUnless(SYMLINKS_OK, "platform forbids unprivileged symlinks")
     def test_a_linked_run_directory_is_refused(self):
@@ -240,9 +161,7 @@ class LinkedDirectoryTests(_SessionsDirCase):
         outside = Path(self._tmp.name) / "elsewhere2"
         outside.mkdir()
         (store.runs_root(self.root) / "run2").symlink_to(outside)
-        self._transcript()
-        self.assertFalse(FU.write_descriptor(
-            "run2", "c1", sid="sid-1", root=self.root))
+        self.assertFalse(FU.write_resume("run2", "c1", resume=_RID, root=self.root))
         self.assertEqual(list(outside.iterdir()), [])
 
     @unittest.skipUnless(SYMLINKS_OK, "platform forbids unprivileged symlinks")
@@ -257,9 +176,7 @@ class LinkedDirectoryTests(_SessionsDirCase):
             shutil.rmtree(child)
         runs.rmdir()
         runs.symlink_to(outside)
-        self._transcript()
-        self.assertFalse(FU.write_descriptor(
-            "run9", "c1", sid="sid-1", root=self.root))
+        self.assertFalse(FU.write_resume("run9", "c1", resume=_RID, root=self.root))
         self.assertEqual(list(outside.iterdir()), [])
 
     # ── The same plants staged as a Windows JUNCTION ──
@@ -271,10 +188,9 @@ class LinkedDirectoryTests(_SessionsDirCase):
     # -- a plain symlink on POSIX, a junction on Windows -- so these run on every
     # platform with nothing gated away.
     #
-    # These assert on followup_dir() directly rather than through
-    # write_descriptor(). write_descriptor has preconditions of its own that
-    # return False for unrelated reasons, which would mask the bypass and make a
-    # green test look like proof.
+    # These assert on followup_dir() directly rather than through write_resume(),
+    # which has preconditions of its own that return False for unrelated reasons
+    # and would mask the bypass.
 
     def _plant(self, where: str) -> Path:
         """Plant a directory link at *where* and return the attacker's directory."""
@@ -333,108 +249,62 @@ class LinkedDirectoryTests(_SessionsDirCase):
                 link.is_symlink(), "expected a junction -- the arm under test")
 
 
-class ResumableTests(_SessionsDirCase):
-    """Whether a follow-up would restore the review, decided before it is offered."""
-
+class ResumableTests(_RunCase):
     def test_no_record_is_reported_as_such(self):
         desc, reason = FU.resumable("run1", "c1", self.root)
         self.assertIsNone(desc)
         self.assertEqual(reason, FU.ERR_NO_DESCRIPTOR)
 
-    def test_a_missing_transcript_is_refused_rather_than_attempted(self):
-        """A session resumed from nothing still answers, with no idea what was
-        reviewed — the one outcome worse than offering nothing."""
-        self._transcript()
-        FU.write_descriptor("run1", "c1", sid="sid-1", root=self.root)
-        (self.sessions / "sid-1.json").unlink()
+    def test_a_kept_review_is_resumable(self):
+        FU.write_resume("run1", "c1", resume=_RID, root=self.root)
+        desc, reason = FU.resumable("run1", "c1", self.root)
+        self.assertEqual((desc["resume"], reason), (_RID, ""))
+
+    def test_a_pointer_past_the_records_lifetime_is_not_offered(self):
+        path = FU.resume_path("run1", "c1", self.root)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        old = time.time() - FU.OFFER_MAX_IDLE_SECS - 60
+        path.write_text(json.dumps({"resume": _RID, "created_at": old}), encoding="utf-8")
         desc, reason = FU.resumable("run1", "c1", self.root)
         self.assertIsNone(desc)
         self.assertEqual(reason, FU.ERR_TRANSCRIPT_GONE)
 
-    def test_a_recorded_review_with_its_transcript_is_resumable(self):
-        self._transcript()
-        FU.write_descriptor("run1", "c1", sid="sid-1", agent="rev",
-                            root=self.root)
-        desc, reason = FU.resumable("run1", "c1", self.root)
-        self.assertEqual(reason, "")
-        assert desc is not None
-        self.assertEqual(desc["sid"], "sid-1")
-        self.assertEqual(desc["agent"], "rev")
 
-
-class ForgetTests(_SessionsDirCase):
-    def test_forget_stops_the_offer_without_deleting_the_session(self):
-        """A session id read back from the descriptor proves its FORM, never which
-        session Sage recorded -- the reviewer can write that file itself. Deleting
-        on that authority would let a planted id name any session on the machine.
-        """
-        self._transcript()
-        FU.write_descriptor("run1", "c1", sid="sid-1", root=self.root)
+class ForgetTests(_RunCase):
+    def test_forget_stops_the_offer(self):
+        FU.write_resume("run1", "c1", resume=_RID, root=self.root)
         FU.forget("run1", "c1", self.root)
-        self.assertIsNone(FU.read_descriptor("run1", "c1", self.root))
-        self.assertTrue((self.sessions / "sid-1.json").exists())
-        self.assertTrue((self.sessions / "sid-1.jsonl").exists())
-
-    def test_a_planted_descriptor_cannot_delete_another_session(self):
-        victim = self._transcript("someone-elses-session")
-        path = FU.descriptor_path("run1", "c1", self.root)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text('{"sid": "someone-elses-session"}', encoding="utf-8")
-        FU.forget("run1", "c1", self.root)
-        self.assertTrue(victim.exists())
+        self.assertIsNone(FU.read_resume("run1", "c1", self.root))
 
     def test_forget_is_idempotent(self):
-        FU.forget("run1", "never-recorded", self.root)  # must not raise
+        FU.forget("run1", "c1", self.root)
+        FU.forget("run1", "c1", self.root)
 
 
-class PruneTests(_SessionsDirCase):
-    """Follow-up offers age out; the transcripts behind them are not ours to delete."""
+class PruneTests(_RunCase):
+    def _pointer(self, change_id: str, age: float) -> Path:
+        path = FU.resume_path("run1", change_id, self.root)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"resume": _RID, "created_at": time.time() - age}),
+                        encoding="utf-8")
+        return path
 
-    def _age(self, sid: str, secs: float) -> None:
-        old = os.stat(self.sessions / f"{sid}.json").st_mtime - secs
-        for suffix in (".json", ".jsonl"):
-            os.utime(self.sessions / f"{sid}{suffix}", (old, old))
-
-    def _record(self, change: str, sid: str, created_at: float) -> None:
-        self._transcript(sid)
-        FU.write_descriptor("run1", change, sid=sid, root=self.root)
-        path = FU.descriptor_path("run1", change, self.root)
-        data = json.loads(path.read_text(encoding="utf-8"))
-        data["created_at"] = created_at
-        path.write_text(json.dumps(data), encoding="utf-8")
-
-    def test_an_untouched_offer_is_retired(self):
-        self._record("c1", "sid-old", time.time() - FU.OFFER_MAX_IDLE_SECS * 2)
-        self._age("sid-old", FU.OFFER_MAX_IDLE_SECS * 2)
+    def test_an_offer_past_the_records_lifetime_is_retired(self):
+        old = self._pointer("c1", FU.OFFER_MAX_IDLE_SECS + 60)
+        fresh = self._pointer("c2", 60)
         self.assertEqual(FU.prune(root=self.root), 1)
-        self.assertIsNone(FU.read_descriptor("run1", "c1", self.root))
+        self.assertFalse(old.exists())
+        self.assertTrue(fresh.exists())
 
-    def test_pruning_never_deletes_the_transcript(self):
-        """The sweep can retire an offer; it cannot hollow out a session. An open
-        follow-up conversation lives on that file.
-        """
-        self._record("c1", "sid-old", time.time() - FU.OFFER_MAX_IDLE_SECS * 2)
-        self._age("sid-old", FU.OFFER_MAX_IDLE_SECS * 2)
-        FU.prune(root=self.root)
-        self.assertTrue((self.sessions / "sid-old.json").exists())
-
-    def test_an_offer_in_use_survives_its_own_review_date(self):
-        """A follow-up conversation RESUMES this file and keeps appending to it.
-        Aging on the review date alone would retire the panel's link to a
-        conversation that is still live.
-        """
-        self._record("c2", "sid-live",
-                     time.time() - FU.OFFER_MAX_IDLE_SECS * 2)
-        # mtime left fresh: the session was used a moment ago.
-        self.assertEqual(FU.prune(root=self.root), 0)
-        self.assertIsNotNone(FU.read_descriptor("run1", "c2", self.root))
-
-    def test_a_fresh_review_is_kept(self):
-        self._record("c3", "sid-new", time.time())
-        self.assertEqual(FU.prune(root=self.root), 0)
+    def test_an_unreadable_pointer_is_retired(self):
+        path = FU.resume_path("run1", "c3", self.root)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{not json", encoding="utf-8")
+        self.assertEqual(FU.prune(root=self.root), 1)
+        self.assertFalse(path.exists())
 
 
-class LegacyHistoryTests(_SessionsDirCase):
+class LegacyHistoryTests(_RunCase):
     """Questions asked before follow-ups became sessions are still rendered."""
 
     def _write(self, payload: str) -> None:
@@ -487,111 +357,6 @@ class LegacyHistoryTests(_SessionsDirCase):
         turns = FU.read_transcript("run1", "c1", self.root)
         self.assertEqual(turns, [])
         self.assertNotIn("LEAKED", json.dumps(turns))
-
-
-class PoolHandoffTests(unittest.IsolatedAsyncioTestCase):
-    """``ReviewPool.send`` is what makes a review resumable."""
-
-    def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
-        self.recorded: list[tuple] = []
-        self._real_write = FU.write_descriptor
-
-        def _spy(run_id, change_id, *, sid, agent="", cwd="",
-                 provider="acp", root=None):
-            self.recorded.append((run_id, change_id, sid, agent))
-            return True
-
-        FU.write_descriptor = _spy
-
-    def tearDown(self):
-        FU.write_descriptor = self._real_write
-        self._tmp.cleanup()
-
-    async def _send(self, handle, *, keep, stop="end_turn", backend=None):
-        # The pool's work_dir is this test's own temp dir, never `os.getcwd()`:
-        # a sibling test in the same xdist worker can chdir into a directory it
-        # then deletes, and reading the process cwd here would raise
-        # FileNotFoundError depending on how the run happened to shard.
-        pool = RP.ReviewPool(max_workers=1, agent="rev", work_dir=self._tmp.name)
-        self.pool = pool
-
-        class FakeRuntime:
-            async def create_session(self, cwd=None, agent=None):
-                return handle
-
-        served = RP.ACP_BACKEND_KIRO if backend is None else backend
-        pool._holder.acquire = lambda: _done((FakeRuntime(), served))  # type: ignore
-        handle.scripts = [[_ev("text_chunk", text="report"),
-                           _ev("complete", stop_reason=stop)]]
-        return await pool.send("task", timeout=5, keep_session_key=keep)
-
-    async def test_a_kept_review_is_marked_and_recorded_then_destroyed(self):
-        """The session is torn down like any other — only its transcript stays."""
-        h = FakeHandle()
-        out = await self._send(h, keep="run1:c1")
-        self.assertEqual(out, "report")
-        self.assertTrue(h.keep_transcript)
-        self.assertEqual(h.destroyed, 1)
-        # The agent recorded is the one the review actually RAN as (the pool
-        # degrades to the fallback when the reviewer spec is absent), because a
-        # follow-up session has to be created with that same agent.
-        self.assertEqual(self.recorded,
-                         [("run1", "c1", "sid-1", self.pool._agent)])
-
-    async def test_a_kiro_runtime_still_keeps_the_review(self):
-        h = FakeHandle()
-        await self._send(h, keep="run1:c1", backend=RP.ACP_BACKEND_KIRO)
-        self.assertTrue(h.keep_transcript)
-        self.assertEqual(len(self.recorded), 1)
-
-    async def test_a_kas_runtime_offers_no_follow_up(self):
-        """KAS deletes the session at teardown and ``followup`` only reads
-        kiro-cli's store, so a descriptor would name a conversation that is gone."""
-        h = FakeHandle()
-        out = await self._send(h, keep="run1:c1", backend="kas")
-        self.assertEqual(out, "report")
-        self.assertFalse(h.keep_transcript)
-        self.assertEqual(h.destroyed, 1)
-        self.assertEqual(self.recorded, [])
-
-    async def test_without_a_key_nothing_is_kept(self):
-        h = FakeHandle()
-        await self._send(h, keep=None)
-        self.assertFalse(h.keep_transcript)
-        self.assertEqual(h.destroyed, 1)
-        self.assertEqual(self.recorded, [])
-
-    async def test_an_abnormal_turn_is_never_kept(self):
-        """A session whose turn died has no findings to be asked about, and
-        recording it would leave a file nothing will ever load."""
-        h = FakeHandle()
-        with self.assertRaises(RuntimeError):
-            await self._send(h, keep="run1:c1", stop=RP.STOP_REASON_TOOL_STALL)
-        self.assertFalse(h.keep_transcript)
-        self.assertEqual(h.destroyed, 1)
-        self.assertEqual(self.recorded, [])
-
-    async def test_a_malformed_key_is_inert(self):
-        h = FakeHandle()
-        await self._send(h, keep="no-change-id")
-        self.assertEqual(self.recorded, [])
-
-    async def test_a_failed_record_does_not_fail_the_review(self):
-        def _boom(*a, **kw):
-            raise OSError("disk full")
-
-        FU.write_descriptor = _boom
-        h = FakeHandle()
-        out = await self._send(h, keep="run1:c1")
-        self.assertEqual(out, "report")
-        self.assertEqual(h.destroyed, 1)
-
-
-def _done(value):
-    fut: asyncio.Future = asyncio.get_event_loop().create_future()
-    fut.set_result(value)
-    return fut
 
 
 if __name__ == "__main__":  # pragma: no cover

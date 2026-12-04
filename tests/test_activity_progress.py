@@ -2,7 +2,8 @@
 """A single-PR review is ONE worker turn, so the only real evidence of forward
 motion is the reviewer's tool stream. The driver relays it onto the change's
 phase entry, and does so ONLY when the dispatcher accepts the reporter — the
-standalone CLI and test fakes pass a plain ``(task, timeout)`` callable.
+pool's dispatch (``review_pool.make_sync_dispatch``) does, while a plain
+``(task, timeout)`` callable is still a valid dispatcher.
 """
 from __future__ import annotations
 
@@ -61,21 +62,21 @@ class TestActivityRelay(unittest.TestCase):
     def test_relays_the_reviewers_tool_calls_as_activity(self):
         def dispatch(task, timeout=0, on_activity=None):
             if on_activity is not None:
-                on_activity("execute_bash", 1)
-                on_activity("fs_read", 2)
+                on_activity("fs_read", 1)
+                on_activity("grep", 2)
             return {"ok": True, "output": _response(task, _record()), "error": ""}
 
         D.run_review(["CR-1"], dispatch=dispatch, generate_report=False,
                      root=self.root, run_id="run-a", progress=self._progress)
         acts = [e[2]["activity"] for e in self.seen if "activity" in e[2]]
-        self.assertEqual([a["tool"] for a in acts], ["execute_bash", "fs_read"])
+        self.assertEqual([a["tool"] for a in acts], ["fs_read", "grep"])
         self.assertEqual([a["step"] for a in acts], [1, 2])
         # Reported under the reviewing phase, so the UI keeps its spinner.
         self.assertTrue(all(e[1] == "reviewing" for e in self.seen
                             if "activity" in e[2]))
 
     def test_a_plain_dispatcher_still_works(self):
-        # The standalone CLI and every existing test fake take (task, timeout).
+        # A dispatcher that takes only (task, timeout) is handed no reporter.
         calls: list = []
 
         def dispatch(task, timeout=0):
@@ -101,7 +102,7 @@ class TestActivityRelay(unittest.TestCase):
             # Invoke it for real: the driver's reporter has to contain the raise
             # itself, not rely on the pool's guard being the only net.
             if on_activity is not None:
-                on_activity("execute_bash", 1)
+                on_activity("fs_read", 1)
             return {"ok": True, "output": _response(task, _record()), "error": ""}
 
         def boom(cid, phase, extra=None):

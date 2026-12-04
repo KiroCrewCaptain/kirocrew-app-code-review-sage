@@ -11,15 +11,16 @@ deterministic driver owns the dispatch:
                driver dispatches AT MOST ONE coverage follow-up session that
                reviews the still-uncovered files and appends net-new findings.
 
-Every session runs on a **reusable worker pool** (``sage_lib/review_pool.py``): a bounded
-set of long-lived ``AcpClient`` sessions, NOT a fresh ``/api/spawn`` sub-agent
-per change. The driver hands each task to the pool via an injected ``dispatch``
-callable and the call returns when that task's session finishes its turn (i.e.
-the result record is on disk) — so there is no done-flag polling, no lingering
-worker, and no reaper. Because pool workers are direct ACP sessions they bypass
-the SubagentManager entirely: no agent card, no ``:lock:`` approval prompt, no
-Slack relay — the review runs silently. Each reused worker is reset to a clean
-conversation between CRs so reviews never cross-contaminate.
+Every session runs on the gateway's turn pool (``sage_lib/review_pool.py``): one
+unattended pooled turn of this app's own reviewer agent per task, on a session of its
+own that the gateway destroys when the task ends, so reviews never cross-contaminate.
+Before each task this driver prepares the task's work dir with its own code
+(``sage_lib/workspace.py``: the change fetched through the gateway-run ``gh``, its
+learned patterns, its rule pack and the ruleset), and the reviewer only reads and
+searches there. The driver hands each task to the pool via an injected ``dispatch``
+callable and the call returns when that task's turn ends, with the reviewer's
+response envelope -- so there is no done-flag polling, no lingering worker, and no
+reaper.
 
 The driver then builds the Focus Report deterministically. The orchestrating
 session cannot review inline because the driver owns the dispatch. The per-change
@@ -44,8 +45,6 @@ import secrets
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -54,72 +53,36 @@ from typing import Any
 _APP_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if __package__:
     from . import (
-        _host,
         adapters,
         discovery,
         followup,
+        gateway_api,
+        learning,
         pipeline,
         report,
         results,
         review_pool,
         store,
         worker_response,
+        workspace,
     )
 else:  # pragma: no cover - run as a script (`<python> sage_lib/review_driver.py`)
     if _APP_ROOT not in sys.path:
         sys.path.insert(0, _APP_ROOT)
     from sage_lib import (  # type: ignore[no-redef]
-        _host,
         adapters,
         discovery,
         followup,
+        gateway_api,
+        learning,
         pipeline,
         report,
         results,
         review_pool,
         store,
         worker_response,
+        workspace,
     )
-
-
-# The shared read-degrade helper is the gateway's (``_host``). Without it the
-# fallback keeps the silent tolerance the built-in's standalone path had; under
-# the gateway the real helper adds the one warning.
-def _fallback_read_json_or(path, default, *, logger=None, what=None):  # type: ignore
-    try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return default
-
-
-read_json_or = _host.attr("kiro_crew.atomic_write", "read_json_or") or _fallback_read_json_or
-
-
-# Every loopback call below carries X-Internal-Secret, and urlopen honours
-# HTTP_PROXY for loopback addresses, so a proxied environment would send the
-# secret to the proxy in cleartext. The fallback must therefore stay
-# proxy-disabled too -- degrading to a bare urlopen would leave a host without
-# the gateway's helper carrying the leak this closes.
-#
-# It must ALSO refuse redirects, for the same reason the real helper does.
-# "These endpoints never return a redirect" is wrong for `_probe`, whose entire
-# job is to dial candidate ports that may have something other than our gateway
-# listening. A 302 from one of those would replay the secret to whatever host
-# Location names.
-class _FallbackNoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-def _fallback_loopback_urlopen(req: urllib.request.Request | str, timeout: float):
-    return urllib.request.build_opener(
-        urllib.request.ProxyHandler({}), _FallbackNoRedirect()
-    ).open(req, timeout=timeout)
-
-
-loopback_urlopen = (
-    _host.attr("kiro_crew.loopback_http", "loopback_urlopen") or _fallback_loopback_urlopen
-)
 
 # Re-exported: tests and callers keep using `review_driver.<name>` for these.
 _MAX_ENVELOPE_CANDIDATES = worker_response._MAX_ENVELOPE_CANDIDATES
@@ -141,91 +104,104 @@ def _redact(text: str) -> str:
 
 
 DEFAULT_TASK_TIMEOUT = 5400  # 90 min per review turn (the governing cap — passed
-#   through run_review -> _one -> dispatch -> pool.send -> handle.prompt). A single
+#   through run_review -> _one -> dispatch -> pool.send -> the pooled turn). A single
 #   thorough pass needs headroom that a 30-min cap would force-kill on large PRs.
-#   Stays under the runtime's 2h prompt default.
 _REPORT_ARTIFACT_TAG = "sage-report"  # tags every per-run report artifact
 DEFAULT_REPORT_RETENTION = 20  # keep the N most-recent report artifacts; prune older
 
 
-def _api_request(method: str, path: str, body: dict | None = None, timeout: int = 30) -> dict:
-    """Authenticated loopback call to the gateway API. Never raises."""
-    base = _gateway_base()
-    # The credential belongs to the gateway this call DIALS, so it is read for the
-    # port carried by the resolved base rather than from the home-wide file, which
-    # names whichever generation wrote it last. An unparseable base leaves no dial
-    # target to name, and a credential for an unknown gateway is not a thing that
-    # exists -- so that is an error, not a reason to fall back to a home-wide read.
-    try:
-        base_port = int(base.rsplit(":", 1)[1])
-    except (IndexError, ValueError):
-        return {"error": f"could not read a port from the gateway base {base!r}"}
-    secret = _local_secret(base_port)
-    if not secret:
-        return {"error": "gateway IPC secret unavailable"}
-    headers = {"X-Internal-Secret": secret}
-    data = None
-    if body is not None:
-        data = json.dumps(body).encode()
-        headers["Content-Type"] = "application/json"
-    try:
-        req = urllib.request.Request(base + path, data=data, headers=headers, method=method)
-        with loopback_urlopen(req, timeout=timeout) as resp:
-            raw = resp.read()
-            return json.loads(raw) if raw else {}
-    except Exception as e:
-        return {"error": str(e)}
+def _own_reports(items: object) -> list[dict]:
+    """The report artifacts of a listing that THIS app created, newest first.
+
+    Only a row whose ``created_by_app`` names this app is one: the gateway writes
+    that mark from the app token that made the artifact, never from a request body,
+    so a report the person or another app tagged ``sage-report``, and one this app
+    made before the mark existed, are never this app's to delete.
+    """
+    rows = [
+        a for a in (items if isinstance(items, list) else [])
+        if isinstance(a, dict)
+        and a.get("created_by_app") == store.APP_NAME
+        and isinstance(a.get("slug"), str)
+        and a.get("slug")
+    ]
+    return sorted(rows, key=lambda a: str(a.get("updated_at") or ""), reverse=True)
 
 
-def _prune_old_reports(keep: int) -> None:
-    """Best-effort: keep only the N most-recent report artifacts (by updated_at);
-    delete older ones so the artifact list doesn't grow unbounded."""
-    lst = _api_request("GET", "/api/artifacts?tag=" + _REPORT_ARTIFACT_TAG)
-    items = lst.get("artifacts") if isinstance(lst, dict) else None
-    if not items:
+async def _prune_old_reports(keep: int) -> None:
+    """Best-effort: keep only this app's N most-recent report artifacts; delete older.
+
+    Each delete goes through the app's own namespace, which the gateway refuses
+    (404) for any artifact this app did not create, so a mistake here can never
+    reach the person's own artifacts.
+    """
+    listed = await gateway_api.list_artifacts(tag=_REPORT_ARTIFACT_TAG)
+    if not listed.ok:
+        logger.debug("report prune: the artifact list answered %s", listed.status)
         return
-    items = sorted(items, key=lambda a: a.get("updated_at", ""), reverse=True)
-    for a in items[max(0, keep) :]:
-        slug = a.get("slug")
-        if slug:
-            _api_request("DELETE", "/api/artifacts/" + slug)
+    for a in _own_reports(listed.body.get("artifacts"))[max(0, keep):]:
+        gone = await gateway_api.delete_own_artifact(str(a["slug"]))
+        if not gone.ok and gone.status != 404:
+            logger.debug("report prune: delete answered %s", gone.status)
 
 
-def _archive_report(html_body: str, root: Path | None = None) -> str | None:
-    """Create a NEW report artifact for this run (one per run, not versions of a
-    single artifact) and prune old ones. Returns the new slug, or None on failure."""
+async def _archive_report_async(html_body: str) -> str | None:
+    """Create a NEW report artifact for this run, then prune this app's old ones."""
     html_body = _redact(html_body)  # scrub LLM output before posting to the dashboard
     ts = time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime())
     slug = "sage-report-" + time.strftime("%Y%m%d-%H%M%S", time.gmtime())
-    d = _api_request(
-        "POST",
-        "/api/artifacts",
+    made = await gateway_api.create_artifact(
         {
             "name": "Code Review Sage Report — " + ts,
             "content": html_body,
             "kind": "widget",
             "tags": ["cr", _REPORT_ARTIFACT_TAG],
             "slug": slug,
-        },
+        }
     )
-    if d.get("error"):
+    if not made.ok:
+        logger.warning("report archive refused: %s", store.redact_text(made.error))
         return None
-    new_slug = d.get("slug") or slug
-    _prune_old_reports(DEFAULT_REPORT_RETENTION)
-    return new_slug
+    new_slug = made.body.get("slug") or slug
+    try:
+        await _prune_old_reports(DEFAULT_REPORT_RETENTION)
+    except Exception:  # noqa: BLE001 - pruning is housekeeping, the archive stands
+        logger.debug("report prune failed", exc_info=True)
+    return str(new_slug)
+
+
+def archive_report_on(loop: asyncio.AbstractEventLoop | None) -> Callable[..., str | None]:
+    """The ``archiver`` a run hands :func:`run_review`, bound to the gateway's *loop*.
+
+    The report is created with this app's own token (``=/api/artifacts``), which
+    marks it as the app's own, and this app's older reports are then deleted
+    through its own namespace. Returns the new slug, or ``None`` when the gateway
+    could not be called or refused the create (the run keeps its in-app report).
+    """
+
+    def _archive(html_body: str, root: Path | None = None) -> str | None:
+        try:
+            return gateway_api.run_sync(_archive_report_async(html_body), loop)
+        except Exception as exc:  # noqa: BLE001 - an archive failure keeps the report
+            logger.warning("report archive failed: %s", store.redact_text(str(exc)))
+            return None
+
+    return _archive
 
 
 def _default_archiver(html_body: str, root: Path | None = None) -> str | None:
-    return _archive_report(html_body, root)
+    """No archive outside the gateway: there is no loop or app token to call it with."""
+    return None
 
 
-def archive_report(html_body: str, root: Path | None = None) -> str | None:
+def archive_report(html_body: str, root: Path | None = None, *,
+                   loop: asyncio.AbstractEventLoop | None = None) -> str | None:
     """Publish a report HTML body as a dashboard artifact; returns the slug or None.
 
     Public entry point for the backend's on-demand "share / export" route, which
     re-archives a run whose automatic archive failed. Same redaction and pruning
     as the automatic path."""
-    return _archive_report(html_body, root)
+    return archive_report_on(loop)(html_body, root)
 
 
 def _resolve_concurrency(explicit: int | None = None) -> int:
@@ -287,12 +263,12 @@ def _confirmed_host(link: str) -> str:
 
     FAILS CLOSED: raises ``AdapterError`` when the link NAMES a host that does
     not (re)validate against ``allowed_hosts()`` — e.g. a GitHub Enterprise
-    host removed from ``github_hosts`` between run start and prompt build, or
-    an unreadable config. Producing a prompt for such a link would let its
-    ``gh api`` calls default to PUBLIC github.com and cross GitHub instances
-    (fetching from — or posting an internal enterprise draft onto — a public
+    host removed from ``github_hosts`` between run start and the work dir's
+    fetch, or an unreadable config. Fetching or posting for such a link would let
+    its ``gh`` calls default to PUBLIC github.com and cross GitHub instances
+    (fetching from, or posting an internal enterprise draft onto, a public
     same-slug PR). A token that names no host (``CR-1``) has no instance to
-    cross to, so it keeps the legacy default-instructions path: ``""`` here
+    cross to, so it keeps the legacy default path: ``""`` here
     means "no host named", never "failed to resolve" — those two cases are
     deliberately NOT allowed to look identical."""
     try:
@@ -303,80 +279,20 @@ def _confirmed_host(link: str) -> str:
         return ""
 
 
-def python_command() -> str:
-    """Absolute interpreter the worker must use for the app's ``sage_lib/...`` commands.
-
-    The prompts hand a session on some host shell a command line, so they have to
-    name an interpreter that exists there. ``python3`` does not: neither the
-    python.org installer nor ``python -m venv`` creates a ``python3.exe`` on
-    Windows, where the name instead resolves to a Microsoft Store app-execution
-    alias that runs no Python — the command then produces no result record and
-    the review yields nothing while looking like it ran. ``sys.executable`` is an
-    absolute path to a real interpreter on every platform, so it satisfies that.
-
-    This returns the path RAW, and deliberately does no shell quoting. Quoting
-    requires knowing the worker's shell, which is not pinned: on Windows the
-    session may get PowerShell or cmd, and the two disagree — a quoted path is a
-    string literal needing PowerShell's call operator in one and a syntax error
-    with that operator in the other. Since a Windows profile with a space in it
-    (``C:\\Users\\First Last\\...``) is ordinary rather than exceptional, guessing
-    wrong would restore the same silent no-result failure for a large share of
-    Windows users. The worker knows its own shell, so the prompt tells it to
-    quote as that shell requires.
-    Deliberately NOT the shared ``resolve_app_python(app_root)`` policy, which
-    prefers ``<app_root>/.venv``'s interpreter. ``store.app_root()`` resolves under
-    ``KIROCREW_HOME`` -- the same writable tree the review worker itself writes into,
-    and that worker is prompt-injectable. A worker that planted an executable at
-    ``.venv/Scripts/python.exe`` would have the NEXT review execute it: arbitrary
-    code execution as the gateway plus forged result records, and persistence into
-    a later run rather than a capability it already had. So the interpreter is taken
-    from the process the prompt is built IN, never from a path the worker can write.
-
-    Nothing is given up by declining the venv preference here. That preference
-    exists so an app's own dependencies are importable, and this app has no
-    ``requirements.txt``; the only non-stdlib import anywhere in ``sage_lib`` is
-    ``kiro_crew`` itself, which is importable under ``sys.executable`` by
-    construction because that is the interpreter running the gateway. An app venv
-    would in fact be the weaker choice: it need not have ``kiro_crew`` installed
-    at all, which would fail every ``sage_lib`` import instead of just the review.
-    """
-    return sys.executable
-
-
-def _fetch_instruction(link: str) -> str:
-    """Platform-aware FETCH instruction for the gate/deep prompts (GitHub only),
-    carrying the link's confirmed host so the worker pulls the PR from ITS
-    instance's API. Fails closed via ``_confirmed_host`` — no prompt is built
-    for a link whose host cannot be revalidated."""
-    host = _confirmed_host(link)
-    try:
-        platform = pipeline.adapters.detect_platform(link)
-    except Exception:  # a bare legacy token -> default GitHub instructions
-        platform = "github"
-    # An empty host means the token named NO host at all (legacy "CR-1" ids):
-    # those keep the CLI-default flow. A link that NAMES a host — including
-    # github.com — gets it pinned explicitly by fetch_spec.
-    return pipeline.fetch_spec(platform, host=host)
-
-
-def build_consolidation_task(
-    namespace: str, live_path: str, candidate_path: str, out_path: str
-) -> str:
+def build_consolidation_task(namespace: str, live_md: str, candidate_md: str) -> str:
     """Prompt for the one-shot merge that turns staged candidates into the ruleset.
 
     The judgment is the model's: whether a candidate is already covered, whether
     two rules should collapse into one, and how to phrase the survivor. The
-    mechanics are not — the worker WRITES a file and the caller applies it through
-    ``learning.consolidate_apply``, which refuses empty content. That split is why
-    a bad merge cannot silently wipe the ruleset.
+    mechanics are not: both files are handed over in the prompt, the merged ruleset
+    comes back as the reply, and the caller applies it through
+    ``learning.consolidate_apply``, which refuses empty content. That split is why a
+    bad merge cannot silently wipe the ruleset.
     """
     return (
         "You are consolidating Code Review Sage's learned-pattern ruleset for the "
-        f"namespace {namespace!r}. This is a one-shot merge, not a review.\n"
-        f"  * CURRENT ruleset (what reviews load today): {live_path}\n"
-        f"  * PENDING candidates (staged, not yet used):  {candidate_path}\n"
-        "Read both, then write the merged ruleset to "
-        f"{out_path}.\n"
+        f"namespace {namespace!r}. This is a one-shot merge, not a review. You have no "
+        "tools; everything you need is below.\n"
         "Rules for the merge:\n"
         "  1. Keep every current pattern unless a candidate genuinely supersedes "
         "it — this file IS the reviewer's memory, so dropping a rule loses a "
@@ -392,13 +308,42 @@ def build_consolidation_task(
         "     ### <title> <!-- scope:common --> <!-- impact:high|medium|low --> "
         "<!-- added:<ISO8601Z> -->\n"
         "     <one paragraph of guidance on a single line>\n"
-        "  5. Keep the file's leading markdown header. Write NOTHING else to the "
-        "file — no commentary, no fences.\n"
+        "  5. Keep the file's leading markdown header.\n"
         "  6. A candidate header may end in <!-- seen:N --> <!-- last:<ISO8601Z> -->: "
         "how often that lesson was staged. Weigh it, but never write either "
         "comment into the merged file.\n"
-        "Report in your final message how many patterns you kept, merged and "
-        "dropped, and why anything was dropped."
+        "Your reply is the merged ruleset file itself and NOTHING else: no "
+        "commentary, no summary, no Markdown fence.\n"
+        "===== CURRENT ruleset (what reviews load today) =====\n"
+        + live_md
+        + "\n===== PENDING candidates (staged, not yet used) =====\n"
+        + candidate_md
+        + "\n===== end ====="
+    )
+
+
+def _workspace_brief() -> str:
+    """What the reviewer's folder holds, as every review prompt names it."""
+    return (
+        "Your current folder holds everything this review needs, prepared by the app. "
+        "Read it with your file-read tool and search it with your search tool. You "
+        "have no shell and no other tool, and any call that reaches outside this "
+        "folder is refused: do not try one.\n"
+        f"  * `{workspace.RULESET_FILE}`: the `sage-review` skill, your review "
+        "ruleset. Follow it, EXCEPT its shell commands: the app has already done "
+        "them for you (the self-heal, loading the learned patterns, resolving the "
+        "rule pack, fetching and normalizing the change), and you stage a learning "
+        "in your response instead of running a script.\n"
+        f"  * `{workspace.CHANGE_FILE}`: the change as a ReviewTarget (title, "
+        "description, revision, target branch, the changed paths, is_fix), its "
+        "deterministic blast-radius signals and the adapter's warnings.\n"
+        f"  * `{workspace.DIFF_FILE}`: every changed file's diff, one `diff --git` "
+        "section per file. Read it in ranges when it is long.\n"
+        f"  * `{workspace.PATTERNS_FILE}`: the learned patterns of the active "
+        "namespaces; treat them as additional review heuristics.\n"
+        f"  * `{workspace.RULE_PACK_FILE}`, only when `{workspace.CHANGE_FILE}` lists "
+        "it under `files`: the repository's rule pack; apply it as additional "
+        "rules.\n"
     )
 
 
@@ -439,28 +384,22 @@ def build_review_task(change_link: str, *, change_id: str = "", capability: str 
     ship_summary + a coverage signal). Design is one dimension of the review, not a
     separate gated stage; the driver runs neither a gate turn nor a convergence
     loop. The session RECORDS findings only — it never posts (the driver builds the
-    Python-redacted bodies and a separate poster publishes them verbatim)."""
-    py = python_command()
+    Python-redacted bodies and posts them itself, through the gateway)."""
     return (
-        "You are a Code Review Sage reviewer running in an ISOLATED, CLEAN session. "
-        "Do the COMPLETE review of EXACTLY ONE change in a SINGLE thorough pass: "
+        "You are a Code Review Sage reviewer running in an ISOLATED, CLEAN session, "
+        "unattended. Do the COMPLETE review of EXACTLY ONE change in a SINGLE thorough "
+        "pass: "
         + change_link
         + ". There is NO separate gate and NO follow-up round — cover "
         "everything now, carefully, at maximum thinking effort.\n"
-        "Run every `sage_lib/...` command — the ones below AND the ones the skill "
-        "writes as `<python> ...` — with this interpreter: `" + py + "`. Use that "
-        "absolute path verbatim (quote it as YOUR shell requires if it contains "
-        "spaces); do NOT substitute `python3` or `python`.\n"
-        "Load the `sage-review` skill and follow its per-change review ruleset:\n"
-        "  1. Self-heal the store; load patterns from active namespaces "
-        "(`" + py + " sage_lib/learning.py list-for-review`).\n"
-        "  2. Resolve the per-repo rule pack (if any) and apply it as additional rules.\n"
-        "  3. Fetch the change — " + _fetch_instruction(change_link) + " — and "
-        "normalize via `"
-        + py
-        + " sage_lib/pipeline.py prepare --link "
-        + change_link
-        + " --payload-file <file>`.\n"
+        + _workspace_brief()
+        + "Follow the ruleset's per-change review:\n"
+        "  1. Read the ruleset, the change, the learned patterns and, when listed, "
+        "the rule pack.\n"
+        "  2. Review the diff against the description and the blast radius; read the "
+        "whole diff, not a sample.\n"
+        "  3. The change is already fetched and normalized: review what the folder "
+        "holds, and nothing you would have to fetch.\n"
         "  4. DESIGN dimension (THINK DEEPLY — highest leverage): work the change "
         "through the skill's `Deep design reasoning` lenses (architectural fit, "
         "contract/data evolution, alternatives & proportionality, failure modes, "
@@ -488,7 +427,7 @@ def build_review_task(change_link: str, *, change_id: str = "", capability: str 
         "actually reviewed, and `coverage_complete` to true ONLY if that list covers "
         "every changed file — otherwise set it false (the driver will run ONE "
         "targeted follow-up on the remainder). Do not pad the list; report honestly.\n"
-        "  7. RECORD ONLY — do NOT post any comments. Do NOT write any result file. "
+        "  7. RECORD ONLY — do NOT post anything and do NOT write any file. "
         "Your final response MUST be one JSON object and nothing else (no Markdown fence or "
         'prose): {"schema": "'
         + _RESPONSE_SCHEMA
@@ -506,8 +445,8 @@ def build_review_task(change_link: str, *, change_id: str = "", capability: str 
         "suggestion, snippet, lang); `counts` {red,yellow}; `ship_summary` (ONE straightforward "
         "line: good-to-ship + reason when there are no 🔴, or not-ready + the "
         "must-fix/design reason otherwise); `files_covered`; `coverage_complete`; "
-        "deep_reviewed=true. The driver builds the redacted bodies and a separate "
-        "poster publishes them — you MUST NOT call any comment tool.\n"
+        "deep_reviewed=true. The driver builds the redacted bodies and posts them "
+        "itself; nothing you write reaches the pull request directly.\n"
         "     `headline` is the finding's CONCLUSION in ONE sentence under about 100 "
         "characters: what is actually wrong, stated directly. It is the only line a "
         "reader is guaranteed to see, so it must stand alone — no hedging, no leading "
@@ -515,10 +454,14 @@ def build_review_task(change_link: str, *, change_id: str = "", capability: str 
         "not merely the first sentence of `observation` restated. `observation` then "
         "carries the evidence, `consequence` the chain of harm, `suggestion` the fix.\n"
         "  8. If this change is itself a FIX (is_fix), run INLINE miss-analysis "
-        "(learn-from-sage): trace the introducing change, ask which dimension was "
-        "blind, and STAGE the learning "
-        "(`" + py + " sage_lib/learning.py stage --file <pattern.json> --source fix_introduce`) "
-        "— NOT applied to the live ruleset until a human consolidates.\n"
+        "(learn-from-sage) as far as the diff and description allow: which "
+        "dimension was blind, and what check would have caught this class? When it "
+        "passes the quality gate (general, non-trivial, fits a dimension), add ONE "
+        'top-level `"learning"` object beside `record` in the same response: '
+        '{"title": "<one line>", "guidance": "<one paragraph>", "scope": "common", '
+        '"impact": "high|medium|low"}. The app stages it as a candidate (source '
+        "fix_introduce); it is NOT applied to the live ruleset until a human "
+        "consolidates.\n"
         "Do NOT spawn further subagents. Execute; do not ask questions."
     )
 
@@ -536,33 +479,22 @@ def build_review_followup_task(
     changed files and APPENDS only net-new findings (never repeats/removes existing
     ones), then marks coverage complete. It runs at most one targeted pass,
     signal-driven, not count-delta-driven."""
-    py = python_command()
     base_record_json = json.dumps(base_record or {}, sort_keys=True, separators=(",", ":"))
     return (
-        "You are a Code Review Sage reviewer running in an ISOLATED, CLEAN session. "
-        "A prior pass reviewed EXACTLY ONE change: " + change_link + " but reported "
-        "INCOMPLETE file coverage (coverage_complete=false). The immutable prior-record "
-        "digest is `" + base_digest + "`; its authoritative JSON is `" + base_record_json + "`.\n"
-        "Run every `sage_lib/...` command — the ones below AND the ones the skill "
-        "writes as `<python> ...` — with this interpreter: `" + py + "`. Use that "
-        "absolute path verbatim (quote it as YOUR shell requires if it contains "
-        "spaces); do NOT substitute `python3` or `python`.\n"
-        "Load the `sage-review` skill and follow its per-change review ruleset:\n"
-        "  1. Self-heal the store; load patterns "
-        "(`" + py + " sage_lib/learning.py list-for-review`).\n"
-        "  2. Resolve the per-repo rule pack (if any) and apply it as additional rules.\n"
-        "  3. Fetch the change — " + _fetch_instruction(change_link) + " — and "
-        "normalize via `"
-        + py
-        + " sage_lib/pipeline.py prepare --link "
-        + change_link
-        + " --payload-file <file>`. The driver retains the prior record; do not read or "
-        "write a result file.\n"
-        "  4. Review ONLY the changed files NOT already in `files_covered`, against "
+        "You are a Code Review Sage reviewer running in an ISOLATED, CLEAN session, "
+        "unattended. A prior pass reviewed EXACTLY ONE change: " + change_link + " but "
+        "reported INCOMPLETE file coverage (coverage_complete=false). The immutable "
+        "prior-record digest is `" + base_digest + "`; its authoritative JSON is `"
+        + base_record_json + "`.\n"
+        + _workspace_brief()
+        + "Follow the ruleset's per-change review:\n"
+        "  1. Read the ruleset, the change, the learned patterns and, when listed, "
+        "the rule pack. The driver retains the prior record; do not write any file.\n"
+        "  2. Review ONLY the changed files NOT already in `files_covered`, against "
         "ALL 9 code dimensions AND the design lenses, with the same three-tier "
         "severity (🔴/🟡, drop nice-to-haves) and the description<->diff fidelity + "
         "security threat-chain checks.\n"
-        "  5. RECORD ONLY — APPEND only NET-NEW findings (do NOT repeat, reword, or "
+        "  3. RECORD ONLY — APPEND only NET-NEW findings (do NOT repeat, reword, or "
         "remove any already-recorded finding); each carries the SAME fields as the "
         "first pass (file, line, severity, dimension, headline, observation, "
         "consequence, suggestion, snippet, lang), where `headline` is the finding's "
@@ -570,8 +502,8 @@ def build_review_followup_task(
         "{red,yellow} over "
         "the FULL list; refresh `ship_summary`; extend `files_covered` to include "
         "every changed file and set `coverage_complete=true`; preserve every first-pass "
-        "metadata field, including revision. You MUST NOT call any comment tool.\n"
-        "  6. Your final response MUST be one JSON object and nothing else (no Markdown "
+        "metadata field, including revision.\n"
+        "  4. Your final response MUST be one JSON object and nothing else (no Markdown "
         'fence or prose): {"schema": "'
         + _RESPONSE_SCHEMA
         + '", "version": '
@@ -587,193 +519,6 @@ def build_review_followup_task(
         "retain every prior finding unchanged and append only new findings.\n"
         "Do NOT spawn further subagents. Execute; do not ask questions."
     )
-
-
-def build_post_task(change_link: str) -> str:
-    """Poster prompt: publish the driver-built, Python-REDACTED DRAFT comments for
-    one change. The bodies are authoritative and already scrubbed in Python — the
-    poster posts them VERBATIM and only resolves the (non-sensitive) anchor. This
-    is what makes PR-surface redaction deterministic (security-controls): no LLM
-    free-text reaches the PR, because the LLM never composes a posted body."""
-    _preamble = (
-        "You are a Code Review Sage poster running in an ISOLATED, CLEAN session. "
-        "Your ONLY job: publish pre-built, pre-redacted DRAFT review comments for "
-        "EXACTLY ONE change: " + change_link + ". The comment bodies are AUTHORITATIVE "
-        "and already redacted in Python — post each one VERBATIM. Do NOT compose, edit, "
-        "summarize, truncate, translate, or add to any body.\n"
-    )
-    # FAIL CLOSED on host resolution — the host decides which GitHub instance
-    # every `gh api` call in this prompt targets. `_confirmed_host` raises when
-    # the link names a host that does not revalidate (a GHE host removed from
-    # `github_hosts` mid-run, an unreadable config); producing a prompt then
-    # would let every call default to PUBLIC github.com and post an internal
-    # enterprise draft onto a public same-slug PR. The raise is converted to a
-    # per-change post failure by `post_recorded`. An empty host means the token
-    # named NO host at all (legacy "CR-1" ids) — never a failed resolution.
-    host = _confirmed_host(change_link)
-    if host:
-        # ALWAYS name the host — including github.com — so the poster's gh
-        # calls can never drift to the CLI's configured default instance.
-        _preamble += (
-            f"This PR lives on the GitHub host `{host}`: add "
-            f"`--hostname {host}` to EVERY `gh api` call below.\n"
-        )
-    # GitHub's draft is a PENDING review: ONE API call carrying all inline
-    # comments + a body, created WITHOUT an `event` key so it is NOT submitted.
-    # The envelope is pre-built + redacted in Python (`github_review_payload`);
-    # the poster posts it verbatim and never submits. A HUMAN submits it.
-    return (
-        _preamble + "  1. Read data/results/<id>.json and take its `github_review_payload` "
-        "object (fields: body, comments[], optional commit_id). It was assembled "
-        "AND redacted in Python — use it EXACTLY as given; do NOT rebuild it. Parse "
-        "<owner>/<repo>/<number> from the PR URL.\n"
-        "  2. FIRST clear any stale sage draft: GitHub allows only ONE pending "
-        "review per PR per user, so a leftover one would make step 3 fail with 422. "
-        "GET repos/<owner>/<repo>/pulls/<number>/reviews and, if a review with "
-        'state=="PENDING" exists WHOSE BODY CONTAINS the exact marker '
-        "`[code-review-sage]`, DELETE just that one (DELETE "
-        "repos/<owner>/<repo>/pulls/<number>/reviews/<review_id>) — it is a stale "
-        "sage draft. NEVER delete a non-PENDING review or a PENDING review lacking "
-        "that marker (it may be a human's in-progress draft).\n"
-        "  3. THEN create ONE PENDING (unsubmitted) review, piping "
-        "`github_review_payload` as JSON on stdin (no temp file to clean up):\n"
-        "     <print the payload JSON> | gh api --method POST "
-        "repos/<owner>/<repo>/pulls/<number>/reviews --input -\n"
-        "     The payload has NO `event` key, so GitHub creates the review as "
-        "PENDING — it is NOT submitted and only YOU can see it until a HUMAN "
-        "submits it in the GitHub UI. You MUST NOT add an `event` field, MUST NOT "
-        "call any submit/approve/dismiss endpoint, and MUST NOT run `gh pr review` "
-        "(that would submit immediately). `gh` uses its own stored auth — never "
-        "read, print, or pass any token.\n"
-        "  4. Update data/results/<id>.json: set posted_comments = len(comments) "
-        "plus 1 when `body` is non-empty; set design_comment_posted = true when "
-        "`body` is non-empty (else false). Do NOT modify findings, phase1, "
-        "pending_comments, or github_review_payload.\n"
-        "Do NOT spawn further subagents. Execute; do not ask questions."
-    )
-
-
-_RESOLVED_BASE: str | None = None
-
-
-def _candidate_ports() -> list[int]:
-    """Ports this process can claim as ITS OWN gateway, in order of authority.
-
-    Only self-declared sources are eligible: ``KIROCREW_BOUND_PORT`` (exported by
-    the parent gateway once its listener is bound), then ``KIROCREW_PORT``, then this
-    home's ``config.json`` ``dashboard.url``. The bound port leads because it carries
-    the port actually held: a gateway asked for 5476 but given 5477 has the truth
-    only there, and a ``--port auto`` gateway has no other numeric source at all.
-    A pod deliberately drops it so it never inherits its parent's listener.
-
-    A blind sweep of the common gateway range is deliberately NOT included, because
-    every probe carries that port's own credential -- so a sweep would authenticate
-    against whichever sibling gateway answered first and this app would then create
-    and delete review artifacts in that instance's store. A port we cannot justify
-    as ours is not a discovery candidate; when no source names one the caller falls
-    back to the default and the request errors clearly, which fails closed instead
-    of writing to a stranger.
-    """
-    out: list[int] = []
-
-    def _add(v) -> None:
-        try:
-            p = int(v)
-        except (TypeError, ValueError):
-            return
-        if 1 <= p <= 65535 and p not in out:
-            out.append(p)
-
-    _add(os.environ.get("KIROCREW_BOUND_PORT"))
-    _add(os.environ.get("KIROCREW_PORT"))
-    try:
-        cfg = store.crew_home() / "config.json"
-        if cfg.exists():
-            _cfg = read_json_or(cfg, {}, logger=logger, what="dashboard config")
-            _d = (_cfg.get("dashboard") if isinstance(_cfg, dict) else None) or {}
-            url = _d.get("url") or ""
-            m = re.search(r":(\d+)", url)
-            if m:
-                _add(m.group(1))
-    except Exception:
-        pass
-    return out
-
-
-def _probe(base: str, secret: str) -> bool:
-    """True if a KiroCrew gateway is listening at base (any HTTP response, incl.
-    401/404, means it's there; only connection errors mean it isn't).
-
-    Proxy-disabled deliberately: ``_gateway_base`` calls this once per candidate
-    port, so a cold resolve that misses sends the secret up to len(candidates)
-    times -- this is the highest-multiplicity secret-bearing send in the app."""
-    try:
-        req = urllib.request.Request(
-            base + "/api/spawn", headers={"X-Internal-Secret": secret} if secret else {}
-        )
-        with loopback_urlopen(req, timeout=3) as resp:
-            return resp.status < 500
-    except urllib.error.HTTPError:
-        return True  # a gateway responded (e.g. 401/404) — it's the right port
-    except Exception:
-        return False
-
-
-def _gateway_base() -> str:
-    """Resolve the LIVE gateway base URL by probing candidate ports (cached). The
-    gateway may not run on 5476 and config.json dashboard.url is often empty, so a
-    blind default sends spawns to a dead port — probing finds the real one."""
-    global _RESOLVED_BASE
-    if _RESOLVED_BASE:
-        return _RESOLVED_BASE
-    ports = _candidate_ports()
-    for port in ports:
-        # Dial the IPv4 loopback LITERAL (not the ambiguous ``localhost``): the
-        # credential is paired to the address dialled, and a literal reaches one
-        # family, so a gateway that bound only v4 -- or a wildcard/v4-only
-        # container that publishes a single v4-family entry -- still authenticates.
-        # Dialling ``localhost`` would demand BOTH families be covered and refuse
-        # such an ordinary single-family gateway. Mirrors cli_server's _CLI_LOOPBACK.
-        base = f"http://127.0.0.1:{port}"
-        # Each candidate is probed with ITS OWN credential. A single secret read
-        # before the loop comes from the home-wide file, which holds one slot per
-        # data home: on a host running more than one gateway that names whichever
-        # generation wrote last, so every probe against the others 403s and the
-        # resolution falls through to a guess.
-        if _probe(base, _local_secret(port)):
-            _RESOLVED_BASE = base
-            return base
-    # No candidate answered. Fall back only to a port a source positively NAMED
-    # (ports[0]); do NOT invent 5476. An unnamed default is a guess, and dialing it
-    # with its own credential is how a report write lands in whatever SIBLING gateway
-    # happens to own that port. When no source names a port at all, there is no base
-    # to justify -- return empty so _api_request fails closed with a clear error
-    # rather than authenticating against a stranger.
-    return f"http://127.0.0.1:{ports[0]}" if ports else ""
-
-
-def _local_secret(port: int) -> str:
-    """Credential for the gateway on *port*, via the shared resolver.
-
-    The per-port-then-shared order lives in the gateway's
-    ``config.loader.read_local_secret`` (looked up by name, at call time);
-    duplicating it here would give this surface its own copy to drift. The shared
-    resolver is authoritative, INCLUDING its fail-closed refusal (a ``""`` return
-    for an uncovered family or an unreadable ``run/``): this never falls through to
-    the home-wide file on that refusal, which would send a different listener's
-    credential and reintroduce the desync the shared resolver closes.
-
-    A host without the resolver gets no credential. The built-in read
-    ``<home>/.local_secret`` there, a path only its standalone use reached; that file
-    names whichever gateway generation wrote it last, so this copy does not.
-
-    *port* is required for the same reason it is required there: the credential is
-    only valid for the gateway it belongs to, so the dial target is never inferred.
-    """
-    read_local_secret = _host.attr("kiro_crew.config.loader", "read_local_secret")
-    if read_local_secret is None:
-        return ""
-    return read_local_secret(port, dial_host="127.0.0.1")
 
 
 def _unconfigured_dispatch(task: str, timeout: int = DEFAULT_TASK_TIMEOUT) -> dict:
@@ -808,14 +553,49 @@ def _record_post_refusal(cur: dict, root: Path | None, run_id: str | None) -> No
         )
 
 
+def _post_draft(link: str, payload: dict) -> dict:
+    """Replace this app's draft review on the pull request *link* with *payload*.
+
+    GitHub allows one pending review per author on a pull request, so the stale
+    draft this app left (a PENDING review whose body carries ``DRAFT_MARKER``) is
+    deleted first, then ONE pending review is created from *payload* on stdin. A
+    review that is not pending, or that lacks the marker (a human's draft in
+    progress), is never touched. Every call runs through the gateway
+    (``ctx.github_cli``), with the person's login that never reaches this app. The
+    payload carries no ``event``, so nothing is submitted; a person does that.
+
+    Returns ``{"ok", "error"}``; never raises for a ``gh`` failure.
+    """
+    if not isinstance(payload, dict) or "event" in payload:
+        # Refused before the stale draft is deleted, so a payload that could never be
+        # sent leaves the pull request as it was.
+        return {"ok": False, "error": "refusing to post: the draft payload must name no event"}
+    try:
+        host, owner, repo, number = adapters.github_pr_ref(link)
+        reviews = discovery.run_gh_json(
+            f"repos/{owner}/{repo}/pulls/{number}/reviews", jq=".[]", paginate=True, host=host
+        )
+        for rev in reviews:
+            if str(rev.get("state") or "") != "PENDING":
+                continue
+            if pipeline.DRAFT_MARKER not in str(rev.get("body") or ""):
+                continue
+            rid = rev.get("id")
+            if isinstance(rid, int) and not isinstance(rid, bool) and rid > 0:
+                discovery.delete_pending_review(host, owner, repo, number, rid)
+        discovery.create_pending_review(host, owner, repo, number, payload)
+    except (discovery.GhError, adapters.AdapterError, ValueError) as exc:
+        return {"ok": False, "error": store.redact_text(str(exc))}
+    return {"ok": True, "error": ""}
+
+
 def post_recorded(
     change_id: str,
     link: str,
     *,
-    dispatch,
+    poster=None,
     root: Path | None = None,
     run_id: str | None = None,
-    timeout: float = DEFAULT_TASK_TIMEOUT,
     keys: list[str] | None = None,
     confirm=None,
     accepted_record: dict | None = None,
@@ -824,15 +604,14 @@ def post_recorded(
 
     Builds the draft comment bodies from the recorded findings plus the always-on
     ship-readiness comment, REDACTS each in Python (``pipeline.build_pending_comments``
-    -> ``_redact``), persists them into the record, then dispatches the verbatim
-    poster. Redaction is deterministic HERE — no LLM free-text reaches the pull
-    request, which is the security property the split between reviewer and poster
-    exists to guarantee.
+    -> ``_redact``), persists them into the record, then posts the payload verbatim
+    from this app's own code (``poster``, :func:`_post_draft` by default). Redaction
+    is deterministic HERE — no LLM free-text reaches the pull request.
 
     Used by two callers: the opt-in ``review.auto_post`` path inside a run, and
     the explicit "post comments" action, which is the same operation deferred
-    until the user asks for it. Returns posting stats; no poster is spawned when
-    there is nothing to post.
+    until the user asks for it. Returns posting stats; nothing is sent when there
+    is nothing to post.
 
     ``keys`` selects individual comments (see ``build_pending_comments``) so the
     author can send the findings they agree with and leave the rest. Already-posted
@@ -918,18 +697,11 @@ def post_recorded(
                 "expected_units": 0,
                 "posted_keys": list(already),
             }
-    # Clear the delivery fields before the record goes to the poster. They are
-    # what the poster writes back as its ONLY evidence of delivery, so a value
-    # left over from an earlier attempt is indistinguishable from one it just
-    # wrote: a first post that partially failed leaves `posted_comments` at 3,
-    # the one-comment retry publishes that record, a poster that delivers
-    # nothing writes nothing, and `3 >= 1` then marks the comment delivered and
-    # adds it to `posted_keys` — permanently skipping a finding that was never
-    # posted. Zeroing them means the check can only ever pass on a count written
-    # by THIS attempt. `posted_keys` is deliberately not cleared: it is the
-    # durable ledger of what really landed, and forgetting it would duplicate.
-    # The posting-skipped path below already resets these two for the same
-    # reason; this is the sibling that did not.
+    # Clear the delivery fields before the post. They are what the confirmation
+    # below writes as its ONLY evidence of delivery, so a value left over from an
+    # earlier attempt must never read as this attempt's. `posted_keys` is
+    # deliberately not cleared: it is the durable ledger of what really landed, and
+    # forgetting it would duplicate.
     cur["posted_comments"] = 0
     cur["design_comment_posted"] = False
     try:
@@ -937,57 +709,19 @@ def post_recorded(
     except (OSError, ValueError, RecursionError) as exc:
         return {
             "post_ok": False,
-            "post_error": store.redact_text(f"could not persist poster record: {exc}"),
+            "post_error": store.redact_text(f"could not persist the review record: {exc}"),
             "posted_comments": 0,
             "design_comment_posted": False,
             "pending": len(pending),
             "expected_units": 0,
             "posted_keys": list(already),
         }
-    # The poster reads github_review_payload from the shared path named in its
-    # prompt, and writes posted_comments back there.
-    #
-    # A False return on a RUN-SCOPED record means the trusted record is NOT what
-    # sits at that path -- `publish_to_shared` refuses when its own no-follow read
-    # is blocked, which is exactly the case where a sibling worker replaced the
-    # record with a link. Dispatching anyway would point the poster at whatever IS
-    # there and publish it to the pull request, so the failure has to abort.
-    #
-    # Without a run_id the record already IS the shared one: publishing is a no-op
-    # that also reports False, and treating that as refusal would abort every
-    # unscoped post. The guard therefore applies only where a copy was required.
-    staged_ok = True
-    if accepted_record is not None:
-        # The shared path is worker-writable: anything can sit there (a
-        # directory, a link), and a failed staging write is this change's post
-        # failure, never an exception that aborts the rest of the batch.
-        try:
-            results.write_result(cur, root, None)
-        except (OSError, ValueError, RecursionError):
-            staged_ok = False
-    elif run_id and not results.publish_to_shared(change_id, root, run_id):
-        staged_ok = False
-    if not staged_ok:
-        staged = "could not stage the review record for the poster"
-        cur["post_ok"] = False
-        cur["post_error"] = staged
-        _record_post_refusal(cur, root, run_id)
-        return {
-            "post_ok": False,
-            "post_error": staged,
-            "posted_comments": 0,
-            "design_comment_posted": False,
-            "pending": len(pending),
-            "expected_units": 0,
-            "posted_keys": list(already),
-        }
-    # The prompt builder FAILS CLOSED when the link's host does not revalidate
-    # (see build_post_task): a prompt built with an unconfirmed host would let
-    # its `gh api` calls default to public github.com and land this draft on a
-    # public same-slug PR. Surface that as a per-change post failure — the
-    # record stays on disk for a retry once the host is configured again.
+    # FAIL CLOSED on host resolution: the host decides which GitHub instance every
+    # call reaches. A link naming a host that no longer revalidates (a GHE host
+    # removed from `github_hosts` mid-run, an unreadable config) is refused rather
+    # than posted to a same-slug pull request elsewhere.
     try:
-        post_prompt = build_post_task(link)
+        _confirmed_host(link)
     except pipeline.adapters.AdapterError as exc:
         refused = f"refusing to post: {exc}"
         cur["post_ok"] = False
@@ -1002,80 +736,33 @@ def post_recorded(
             "expected_units": 0,
             "posted_keys": list(already),
         }
-    spawn = dispatch(post_prompt, timeout)
-    results.adopt_from_shared(change_id, root, run_id)
-    after = results.read_result(change_id, root, run_id) or {}
-    if accepted_record is not None:
-        delivery = {
-            key: after[key] for key in ("posted_comments", "design_comment_posted") if key in after
-        }
-        after = json.loads(json.dumps(cur))
-        after.update(delivery)
-        try:
-            results.write_result(after, root, run_id)
-        except (OSError, ValueError, RecursionError) as exc:
-            return {
-                "post_ok": False,
-                "post_error": store.redact_text(f"could not restore accepted review record: {exc}"),
-                "posted_comments": 0,
-                "design_comment_posted": False,
-                "pending": len(pending),
-                "expected_units": 0,
-                "posted_keys": list(already),
-            }
-    ok = bool(spawn.get("ok", False))
-    # The poster writes the count it actually delivered. That write is the ONLY
-    # evidence of delivery — a spawn that merely returned cleanly proves nothing,
-    # and treating it as proof would break the guard that catches a poster which
-    # posted nothing (_record_reviewed refuses to mark a PR reviewed unless
-    # posted >= expected). ``posted_comments`` is therefore never overwritten.
-    delivered = int(after.get("posted_comments", 0) or 0)
-    # Compare against PAYLOAD UNITS, not the finding count. The poster reports
-    # `len(comments) + 1 if body`, and a finding without a usable anchor folds into
-    # the body instead of becoming its own inline comment — so `len(pending)`
-    # over-counts and a complete delivery read as short. `posted_keys` then went
-    # unwritten and the next post duplicated comments already on the pull request.
-    # Non-GitHub platforms have no payload; there the finding count is the unit count.
+    payload = cur.get("github_review_payload") or {}
+    sent = (poster or _post_draft)(link, payload)
+    ok = bool(sent.get("ok", False))
+    after = json.loads(json.dumps(cur))
+    # Compare against PAYLOAD UNITS, not the finding count: a finding without a
+    # usable anchor folds into the body instead of becoming its own inline comment.
     expected_units = (
-        pipeline.review_payload_units(cur["github_review_payload"])
-        if _platform == "github"
-        else len(pending)
+        pipeline.review_payload_units(payload) if _platform == "github" else len(pending)
     )
-    # `confirm` is a seam, not a bypass: it defaults to the real read-back and
-    # exists so tests about WHICH comments a rebuilt draft carries do not each
-    # need a live pull request.
+    # `confirm` is a seam, not a bypass: it defaults to the real read-back and exists
+    # so tests about WHICH comments a rebuilt draft carries do not each need a live
+    # pull request.
     _confirm = confirm or _draft_confirmed
     # One confirmation, two consumers. `posted_keys` is the durable per-finding
     # ledger; `post_ok` is what `_record_reviewed` reads to index the pull request as
-    # reviewed and what `_all_delivered` reads before CLEARING the result records.
-    # Gating only the ledger left the other two riding on the poster's own report, so
-    # a fabricated count still marked the PR reviewed and deleted the records the
-    # retry would have needed -- the more damaging half of the same hole.
-    #
-    # The PAYLOAD is what gets confirmed, not its size: a count is satisfied by any
-    # draft of the right shape, including a previous run's draft the poster never
-    # replaced.
-    confirmed_id = str(_confirm(link, cur.get("github_review_payload") or {}) or "")
-    confirmed = bool(ok) and bool(confirmed_id)
+    # reviewed and what `_all_delivered` reads before CLEARING the result records. A
+    # clean `gh` exit is not delivery evidence, so both ride on the read-back: the
+    # PAYLOAD is what gets confirmed, not its size, so a previous run's draft of the
+    # right shape never counts.
+    confirmed_id = str(_confirm(link, payload) or "") if ok else ""
+    confirmed = bool(confirmed_id)
     if confirmed:
-        # Record WHICH comments landed, not just how many: the count cannot tell a
-        # later call what is already on the pull request, and that is what stops a
-        # second post from duplicating it.
-        #
-        # The gate is a read-back from GitHub, NOT the poster's own report. The
-        # poster is an LLM session and `posted_comments` is a number it writes about
-        # itself (see `build_post_task` step 4), so a prompt-injected reviewer could
-        # claim a delivery that never happened. Fail-closed: an unverifiable delivery
-        # leaves the ledger untouched and reports failure, so the records survive and
-        # the next post re-sends. A visible duplicate can be removed; a silently
-        # dropped finding cannot be recovered.
         after["posted_keys"] = sorted(already | {str(e.get("key")) for e in pending})
-        # A confirmed delivery makes the poster's self-reported count redundant, so
-        # the read-back's own accounting replaces it. Leaving the poster's number in
-        # place let a correct delivery be under-reported: the draft is proven on the
-        # pull request, but `_record_reviewed` compares posted against expected and
-        # refuses to index the head, so the next run posts the same review again.
         after["posted_comments"] = expected_units
+        # The ship comment, not the body: a post of findings only carries a body too,
+        # the marker that identifies the draft.
+        after["design_comment_posted"] = any(e.get("kind") == "design" for e in pending)
         # WHICH draft was delivered, so a view can tell "this run posted at some
         # point" from "the draft pending right now is this run's". A later run
         # replaces the draft by deleting and re-creating it, so a changed id is the
@@ -1084,11 +771,10 @@ def post_recorded(
         try:
             results.write_result(after, root, run_id)
         except (OSError, ValueError, RecursionError) as exc:
-            # Same guard as the two earlier writes of this record: a record the
-            # confirmation fields push past the size cap (or a path a sibling
-            # worker replaced) fails THIS change, never the batch through
-            # `pool.map`. The ledger is unwritten, so the records survive and
-            # the next post re-sends: a visible duplicate, not a lost finding.
+            # A record the confirmation fields push past the size cap fails THIS
+            # change, never the batch. The ledger is unwritten, so the records
+            # survive and the next post re-sends: a visible duplicate, not a lost
+            # finding.
             return {
                 "post_ok": False,
                 "post_error": store.redact_text(f"could not record confirmed delivery: {exc}"),
@@ -1098,25 +784,17 @@ def post_recorded(
                 "expected_units": expected_units,
                 "posted_keys": list(already),
             }
-    elif ok and delivered:
-        # A partial post cannot be attributed to specific comments, so nothing is
-        # marked delivered. Re-posting the selection is the safe direction: a
-        # duplicate is visible and removable, a silently-dropped finding is not.
-        after["post_partial"] = True
     return {
-        # `post_ok` means DELIVERED, not "the spawn exited cleanly". Two readers
-        # depend on that meaning: `_record_reviewed` indexes the pull request as
-        # reviewed, and `_all_delivered` clears the result records afterwards. A
-        # spawn that returned cleanly having posted nothing must not satisfy either.
+        # `post_ok` means DELIVERED, not "gh exited cleanly". Two readers depend on
+        # that meaning: `_record_reviewed` indexes the pull request as reviewed, and
+        # `_all_delivered` clears the result records afterwards.
         "post_ok": confirmed,
         "post_error": (
-            spawn.get("error", "")
+            str(sent.get("error") or "")
             or ("" if confirmed else "the posted draft could not be confirmed on the pull request")
         ),
-        # Authoritative once confirmed: `after["posted_comments"]` holds the payload's
-        # own unit count from above, so this does not echo the poster.
-        "posted_comments": int(after.get("posted_comments", 0) or 0),
-        "design_comment_posted": bool(after.get("design_comment_posted")),
+        "posted_comments": int(after.get("posted_comments", 0) or 0) if confirmed else 0,
+        "design_comment_posted": bool(after.get("design_comment_posted")) if confirmed else False,
         "pending": len(pending),
         # The number of deliverable units actually sent, so the caller can set
         # `posting_expected` from what was sent rather than recomputing it from
@@ -1125,7 +803,7 @@ def post_recorded(
         "posted_keys": list(after.get("posted_keys") or []),
         # Empty unless this attempt confirmed a draft, so a caller can never mistake
         # an earlier run's id for the one pending now.
-        "posted_review_id": str(after.get("posted_review_id") or ""),
+        "posted_review_id": str(after.get("posted_review_id") or "") if confirmed else "",
     }
 
 
@@ -1150,10 +828,9 @@ def _draft_confirmed(link: str, payload: dict) -> str:
     the draft pending right now is the one ITS run delivered, rather than one a
     subsequent run put there.
 
-    Delivery evidence must not come from the process that claims to have delivered.
-    The poster is an LLM session that writes its own `posted_comments`, so this reads
-    the pull request's PENDING reviews back through the app's own `gh api` chokepoint
-    and compares what is there against the payload that was sent.
+    Delivery evidence must not come from the call that claims to have delivered. So
+    this reads the pull request's PENDING reviews back through the gateway-run ``gh``
+    (``ctx.github_cli``) and compares what is there against the payload that was sent.
 
     Comparing on CONTENT rather than a unit count is what makes the read-back mean
     anything. A count alone is satisfied by any draft of the right size, including a
@@ -1352,6 +1029,24 @@ def _patch_positions(patch: str) -> dict[int, int]:
     return positions
 
 
+def _stage_learning(output: object, change_id: str, capability: str,
+                    root: Path | None) -> None:
+    """Stage the learning a fix's review returned beside its record, best-effort.
+
+    The reviewer runs no script, so its miss-analysis comes back in the same bound
+    response envelope as the record (``learning``); this stages it exactly as the
+    ``learning.py stage`` command did, as a candidate (source ``fix_introduce``),
+    never into the live ruleset. A refused or malformed learning is dropped.
+    """
+    pattern = worker_response.bound_learning(output, change_id, capability)
+    if pattern is None:
+        return
+    try:
+        learning.stage_learning(pattern, "fix_introduce", root=root)
+    except (ValueError, OSError) as exc:
+        logger.info("a review's learning was not staged: %s", store.redact_text(str(exc)))
+
+
 def run_review(
     changes: list[str],
     *,
@@ -1367,6 +1062,8 @@ def run_review(
     post: bool | None = None,
     confirm=None,
     preflight=None,
+    poster=None,
+    prepare_workspace=None,
 ) -> dict:
     """One single-pass review task per change (bounded concurrency), plus at most
     one coverage follow-up task when the review reports incomplete coverage.
@@ -1402,7 +1099,12 @@ def run_review(
     ``runtime_unavailable`` with that message, and nothing is dispatched — so a
     host that cannot spawn a reviewer reports the cause instead of completing
     with nothing written. ``None`` (tests, callers owning their own dispatch)
-    skips the check."""
+    skips the check.
+
+    ``prepare_workspace`` builds a change's work dir before its dispatch
+    (``workspace.prepare`` by default: the change fetched through the gateway-run
+    ``gh``, its learned patterns, its rule pack and the ruleset), and ``poster``
+    posts a draft (``_post_draft`` by default); tests inject both."""
     if run_id:
         store.ensure_run_layout(run_id, root)
     store.ensure_layout(root)
@@ -1484,14 +1186,19 @@ def run_review(
     per_change: list[dict] = []
     accepted_records: dict[str, dict] = {}
 
+    prepare = prepare_workspace or workspace.prepare
+    # Set once the gateway refuses the engine itself, so every later change of the
+    # run fails fast with the same message instead of fetching a pull request it
+    # could never review.
+    engine_refusal: dict[str, str] = {}
+
     def _post_pending(change_id: str, link: str) -> dict:
         return post_recorded(
             change_id,
             link,
-            dispatch=dispatch,
+            poster=poster,
             root=root,
             run_id=run_id,
-            timeout=timeout,
             confirm=confirm,
             accepted_record=accepted_records[change_id],
         )
@@ -1545,17 +1252,8 @@ def run_review(
             except Exception:
                 pass
 
-        # Build the response-bound prompt before dispatch. The builder FAILS
-        # CLOSED (raises) when the link's host does not revalidate against
-        # `allowed_hosts()`, and a fetch instruction with an unconfirmed host
-        # would route the worker at public github.com — reviewing (and later
-        # posting about) a same-slug public PR instead of the intended one.
-        capability = secrets.token_urlsafe(32)
-        try:
-            review_prompt = build_review_task(link, change_id=change_id, capability=capability)
-        except pipeline.adapters.AdapterError as exc:
-            refused = f"refusing to review: {exc}"
-            progress(change_id, "failed", {"error": refused, "reason": "review_failed"})
+        def _refused(refused: str, reason: str = "review_failed") -> dict:
+            progress(change_id, "failed", {"error": refused, "reason": reason})
             return {
                 "change": link,
                 "change_id": change_id,
@@ -1569,23 +1267,54 @@ def run_review(
                 "result_recorded": False,
                 "design_block": False,
                 "deep_rounds": 0,
-                "skipped_reason": "review_failed",
+                "skipped_reason": reason,
             }
+
+        if engine_refusal:
+            return _refused(engine_refusal["error"], engine_refusal["reason"])
+
+        # Prepare the work dir before dispatch, from this app's own code. The host
+        # FAILS CLOSED first (`_confirmed_host` raises when the link's host does not
+        # revalidate against `allowed_hosts()`): fetching an unconfirmed host would
+        # read a same-slug public PR instead of the intended one.
+        capability = secrets.token_urlsafe(32)
+        try:
+            _confirmed_host(link)
+            work_dir, prepared = prepare(link, change_id, run_id=run_id, root=root)
+        except pipeline.adapters.AdapterError as exc:
+            return _refused(f"refusing to review: {exc}")
+        except (discovery.GhError, workspace.WorkspaceError) as exc:
+            return _refused(store.redact_text(f"the pull request could not be fetched: {exc}"))
+        except Exception as exc:  # noqa: BLE001 - one change's failure never aborts the batch
+            logger.warning("review work dir for %s failed", change_id, exc_info=True)
+            return _refused(store.redact_text(f"the review could not be prepared: {exc}"))
+        # Checked again: with more than one change in flight, another change's
+        # dispatch may have met the engine refusal while this one was being prepared.
+        if engine_refusal:
+            return _refused(engine_refusal["error"], engine_refusal["reason"])
+        review_prompt = build_review_task(link, change_id=change_id, capability=capability)
         # Keep THIS session (the deep review) resumable: the findings' reasoning
         # is in its context, so it is the only one worth asking about. The
-        # gate/follow-up/post sessions are not kept.
+        # follow-up pass is not kept.
         review_kwargs: dict[str, Any] = {}
         if _accepts_activity(dispatch):
             review_kwargs["on_activity"] = report
         if _accepts_kwarg(dispatch, "keep_session_key"):
             review_kwargs["keep_session_key"] = followup.chat_key(run_id or "", change_id)
-        review_spawn = dispatch(review_prompt, timeout, **review_kwargs)
+        task_kwargs: dict[str, Any] = (
+            {"work_dir": str(work_dir)} if _accepts_kwarg(dispatch, "work_dir") else {}
+        )
+        review_spawn = dispatch(review_prompt, timeout, **review_kwargs, **task_kwargs)
+        if review_spawn.get("reason") == review_pool.ReviewEngineUnsupported.code:
+            engine_refusal.update(
+                error=str(review_spawn.get("error") or ""),
+                reason=review_pool.ReviewEngineUnsupported.code,
+            )
+            return _refused(engine_refusal["error"], engine_refusal["reason"])
         # The accepted record comes back from the persist call, never from a
-        # re-read. `read_result` validates the result contract, not who authored
-        # the file, and every dispatched worker holds file tools reaching
-        # `data/runs/<id>/` -- so a sibling reviewing another change can plant or
-        # overwrite this change's file. Reading that path here would give an
-        # unauthenticated second answer precedence over the authorised one.
+        # re-read. `read_result` validates the result contract, not who authored the
+        # file, so the response envelope this dispatch answered, bound to its
+        # capability, is the one source of the record.
         rev_rec, response_error = _persist_worker_response(
             review_spawn.get("output"),
             change_id=change_id,
@@ -1596,6 +1325,8 @@ def run_review(
         verdict = str(((rev_rec or {}).get("phase1") or {}).get("gate_verdict", "")).upper()
         if rev_rec is not None:
             accepted_records[change_id] = json.loads(json.dumps(rev_rec))
+            if (prepared.get("target") or {}).get("is_fix") is True:
+                _stage_learning(review_spawn.get("output"), change_id, capability, root)
 
         # The gate_*/deep_* keys are kept for downstream compatibility — the run
         # summary, _record_reviewed, and the dashboard read them; with the
@@ -1678,7 +1409,7 @@ def run_review(
                 followup_prompt = None
                 followup_error = str(exc)
             second_pass = (
-                dispatch(followup_prompt, timeout)
+                dispatch(followup_prompt, timeout, **task_kwargs)
                 if followup_prompt
                 else {"ok": False, "output": ""}
             )
@@ -1900,9 +1631,10 @@ def _main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.cmd == "run":
         changes = pipeline.parse_batch(args.changes)
-        # Standalone CLI: stand up a private worker pool on a background event
-        # loop and bridge the (synchronous) driver to it, mirroring how the app
-        # backend wires the shared pool. No /api/spawn, no sub-agents.
+        # Standalone CLI: a background event loop bridging the (synchronous) driver
+        # to the pool, mirroring how the app backend wires it. Outside the gateway
+        # there is no app context, so the preflight refuses every change with the
+        # reason instead of starting anything.
         loop = asyncio.new_event_loop()
         thread = threading.Thread(target=loop.run_forever, daemon=True)
         thread.start()
@@ -1915,6 +1647,7 @@ def _main(argv: list[str] | None = None) -> int:
                 concurrency=args.concurrency,
                 timeout=args.timeout,
                 generate_report=args.report,
+                preflight=review_pool.runtime_preflight,
             )
         finally:
             try:

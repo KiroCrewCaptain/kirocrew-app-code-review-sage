@@ -50,6 +50,10 @@ declare module '@kirocrew/app-sdk' {
     folderId?: string
     /** One of `permissions.chatLaunch.memoryModes`; `'persistent'` when omitted. */
     memoryMode?: 'persistent' | 'incognito' | 'temporary'
+    /** The id `ctx.chat_launch.prepare(key, resume=...)` answered (App Kit level 40): the
+     *  NEW chat starts from that pooled turn of this app's. Refused on a key that holds
+     *  anything, and on a host before level 40. */
+    resume?: string
   }
 
   export interface ImeGuard {

@@ -379,6 +379,8 @@
       },
       "lib": {
         "format": {
+          "cause_engine_kiro_cli": "レビュアーは起動しませんでした: Code Review Sage は Kiro CLI ではレビューできません。Kiro CLI は確認なしでファイルを読むため、そこではレビューを専用フォルダー内に限定できません。レビューは Kiro Crew の既定のエンジンである KAS で動きます。エージェントのバックエンド (agent.acp_backend) を kas にするか、この設定を外してから、もう一度レビューを開始してください。",
+          "cause_engine_unsupported": "レビュアーは起動しませんでした: Code Review Sage はこのエンジンではまだレビューできません。レビューは Kiro Crew の既定のエンジンである KAS で動きます。エージェントのバックエンド (agent.acp_backend) を kas にするか、この設定を外してから、もう一度レビューを開始してください。",
           "cause_no_agent_cli": "レビュアーは起動しませんでした — このホストで kiro-cli の実行ファイルが見つかりませんでした。インストールするか、PATH に追加してください。",
           "cause_no_record": "レビュアーは終了しましたが、指摘は記録されませんでした。",
           "cause_record_incomplete": "レビュアーは指摘の記録を書きましたが、レビューを完了する前に止まりました。",

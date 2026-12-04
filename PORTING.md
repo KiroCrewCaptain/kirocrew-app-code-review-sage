@@ -30,8 +30,9 @@ change here.
 
 ## What carried over unchanged
 
-- `app.json` `name` (`code-review-sage`), `version` (`0.9.6`, the version the wheel
-  built-in carries once Kiro Crew pins this release), `author`,
+- `app.json` `name` (`code-review-sage`), `version` (`0.9.7`; the wheel built-in is
+  `0.9.6`, the last release with a built-in copy, and this release is the one Kiro
+  Crew pins when it deletes that copy), `author`,
   `permissions` (`api: ["/api/apps/code-review-sage", "/api/apps/code-review-sage/*",
   "/api/source/pull-request"]`, `network`, `storage`; the last `api` entry is the
   one kirodotdev/KiroCrew#36343 adds to the built-in's own manifest, which the
@@ -55,12 +56,11 @@ change here.
 - Both skills, `skills/sage-review/SKILL.md` and `skills/learn-from-sage/SKILL.md`,
   byte for byte (pinned by digest), so the materialized skill names and the
   reviewer's instructions do not change.
-- The whole review engine in `sage_lib/`: the one-isolated-session-per-change
-  driver, the worker response envelope, the reviewer pool and its batch-scoped
-  runtime, the blast-radius signals, the Focus Report, the learning store and
-  its consolidation, the follow-up transcripts, the GitHub adapter and the
-  posting path, with their imports changed (below) and nothing else but the
-  fail-closed fallbacks this file lists.
+- The review engine's judgment in `sage_lib/`: the one-isolated-session-per-change
+  driver, the worker response envelope and its capability binding, the
+  blast-radius signals, the Focus Report, the learning store and its
+  consolidation, the GitHub adapter and the draft-only posting payload. How a
+  review RUNS changed (see "The review runs on the gateway's turn pool" below).
 - Every route's method, path, validation, status codes and response shape; the
   run registry (`runs.json`) and its claims; the owner gate on every write.
 - Where the data lives: `<data home>/apps/code-review-sage/data/` (`config.json`,
@@ -68,12 +68,10 @@ change here.
   library derives it from the gateway's data home exactly as the built-in did,
   and it is the directory the gateway hands an installed app as `ctx.data_dir`
   (`register_routes` logs a context that names another one). An update or an
-  adoption keeps `data/`, so nothing a user has is lost. The review workers still
-  run with the app's root as their working directory, so the skills' relative
-  `sage_lib/*.py` and `data/...` paths resolve in an installed copy too.
-- The worker scripts (`<python> sage_lib/store.py --ensure`, `sage_lib/learning.py`,
-  `sage_lib/pipeline.py`, `sage_lib/report.py`, `sage_lib/review_driver.py`) still
-  run as scripts from the app root.
+  adoption keeps `data/`, so nothing a user has is lost.
+- The scripts (`<python> sage_lib/store.py --ensure`, `sage_lib/learning.py`,
+  `sage_lib/pipeline.py`, `sage_lib/report.py`) still run from the app root for a
+  person's own chat (the `learn-from-sage` skill). The reviewer runs none of them.
 
 ## What changed, and why
 
@@ -107,36 +105,44 @@ change here.
 | `GET /runs` reported the pool's static default cap (5) until the first review created the pool (`sage_lib/review_pool.py:966-974`, `backend/routes_parts/review_runs.py:591`) | With no batch running, `max` is the configured `review.max_concurrent` (`effective_max_concurrent()`, read off the loop) | The progress panel read "0 of 5 reviewers busy" for a review that then ran one at a time (`tests/test_backend_routes.py::test_runs_reports_the_configured_cap_before_the_first_review`). |
 | A built-in that ran a review has `.kiro/settings/cli.json` in its record's folder, beside `app.json`: the review worker's Kiro CLI workspace settings (`sage_lib/review_pool.py` `_write_effort_overlay`, written into the worker's working directory, the app's folder) | The tree ships `.kiro/` (`.kiro/README.md`; `.kiro/settings/` is ignored) | Adoption refuses to swap a record whose folder holds an entry beside `app.json` that nothing rebuilds and the pinned tree does not ship, so every user who had run a review would have stayed on the built-in. An entry the tree ships is replaced, as an update replaces it, and the next review writes the settings again (`tests/test_adoptable_root.py`). |
 | The Japanese third highlight said findings are posted as a pending draft GitHub review you submit (`website/src/i18n/locales/ja.json:1157`) | Translated from the English highlight: reviews are read in the app and nothing is posted unless you ask (`app.json` `l10n.ja`, `ui/i18n/ja.json`) | Every other locale says what the English says; this one described a different behaviour. |
+| The review ran on Kiro Crew's private ACP runtime, which the pool started per batch and approved every tool call of itself after the permission floor, writing its own SEL rows (`sage_lib/review_pool.py`) | Each review task is ONE unattended pooled turn of this app's own reviewer agent, `ctx.turns.pool().run(..., agent="code-review-sage-reviewer", work_dir=..., tools=["fs_read", "grep"], unattended=True)` (App Kit levels 38 and 44), at the settings' model and effort, with the tool feed relayed as activity and the pool's width set from `review.max_concurrent` | The gateway owns the session, the admission, the gate and every approval: a call is approved without a prompt only on the allowlist, inside the task's own work dir and where `POLICY ∩ PROFILE` does not deny it, and every other call is refused, never asked, with an SEL row each. The app approves nothing itself. |
+| Reviews ran as `code-review-sage-reviewer` when a spec of that name was installed, else as `kirocrew` (gap 5) | The app ships its reviewer, `agents/code-review-sage-reviewer.json`: a read and a search, `includeMcpJson: false`, nothing pre-approved | An unattended task runs only one of the app's own agents, and only one whose spec approves nothing itself. `permissions.chatLaunch` already names it, so a follow-up chat runs it too. |
+| The reviewer fetched the pull request with `gh api` from its shell, normalized it with `sage_lib/pipeline.py prepare`, loaded the learned patterns with `learning.py list-for-review` and staged a fix's learning with `learning.py stage` | This app's own code prepares each task's work dir before the task (`sage_lib/workspace.py`): `change.json`, `change.diff`, `learned-patterns.md`, the rule pack and `ruleset.md` (the `sage-review` skill), fetched through `ctx.github_cli`; the reviewer reads and searches only there, and a fix's learning comes back in the response envelope (`learning`) and is staged by the driver | An unattended task has no shell: a command's reach cannot be judged, so it is refused. The skills stay byte for byte; the task prompt tells the reviewer the app has run their commands. |
+| A separate poster session posted the draft with `gh api` from its shell and wrote its own `posted_comments` | `review_driver._post_draft`, this app's code: `GET .../reviews`, `DELETE .../reviews/{id}` of only this app's stale PENDING draft, `POST .../reviews --input -`, all through `ctx.github_cli`; delivery still counts only once the read-back confirms the draft's content | No LLM turn writes to the pull request, and the token never reaches the app. |
+| Every `gh` call ran through Kiro Crew's private `github_runner` (`sage_lib/discovery.py`) | `ctx.github_cli.run(args, ...)` (App Kit level 32) for the 11 commands `permissions.githubCli` declares | The gateway holds each argv to a declared command, pins its host (an Enterprise host must be in the operator's `dashboard.github_hosts` as well as in this app's own `github_hosts`), audits it, and returns only the exit code and the redacted output. |
+| The report archive dialled the gateway's own `/api/artifacts` on loopback with its internal secret, and pruned old reports with `DELETE /api/artifacts/{slug}` | `POST /api/artifacts` with the app's own token (`ctx.app_token()`, `=/api/artifacts`), which marks the report `created_by_app`; the prune keeps the newest 20 of the rows so marked and deletes the rest through `DELETE /api/apps/code-review-sage/artifacts/{slug}` (`sage_lib/gateway_api.py`) | The gateway deletes there only an artifact this app created; a report made before the mark existed is never pruned. |
+| The finished-run and posted notifications called `state.notify` off the dashboard state | `POST /api/notifications/push` on the declared `reviews` channel (`notifications.channels`) | The push route every app may call; the gateway names this app as the source. |
+| A follow-up seeded the kiro-cli transcript's session id into the session map (`state.sessions.seed_conversation`) and made its folder through `state.mutate_folders` | The review turn runs with `keep_transcript=True`; the gateway records it as this app's own and answers a record id, kept beside the run (`sage_lib/followup.py`); a follow-up readies the person's chat with `ctx.chat_launch.prepare(key, resume=id)` (App Kit level 40), and the page's `createChat({..., resume})` is the one step that seeds it | The gateway resumes only a turn it recorded itself. A review on an engine that keeps no transcript offers no follow-up, as before; a descriptor the built-in kept names no record of the gateway's and is not offered. |
+| The settings page listed `model_registry.display_list("claude_code")` | `ctx.model_list(request)` (App Kit level 26), the dashboard's own list for the configured engine, its rows' `model_id`; a model is checked with the SDK's `is_model_picker_id` | The model a review asks for is checked again by the pool. |
+| The learning merge was a pool task whose worker wrote the merged file | `ctx.turns.run_oneshot` (level 2), a tool-less turn given both files inline; its reply is the merged ruleset | No worker writes anything, and the merge runs on every engine. |
 
-## Host services without a seam: looked up by name, fail closed
+## Every host surface is public
 
-No module of this app has an `import kiro_crew` statement. The library resolves
-every gateway name through `sage_lib/_host.py` (`attr(module, name)` /
-`module(name)`, plain `importlib`), and the backend through `backend/_host.py`,
-which reuses it; `tests/test_no_host_imports.py` pins that every `kiro_crew` name
-in code is such a lookup's argument. A missing name never breaks the module load:
-the caller falls back exactly as the built-in did when its guarded import failed,
-or, where that fallback was more permissive than the host (the five rows marked
-above), refuses. `register_routes` reports what is missing through `ctx.health`
-(`_host.capability_issues`). Kiro Crew is a pinned **test** dependency
-(`tests/requirements.txt`), so the suite runs against the real collaborators.
+No module of this app has an `import kiro_crew` statement, and the only Kiro Crew
+name in its code is the backend SDK package, `kiro_crew.apps.backend_sdk`, which
+`sage_lib/_host.py` looks up by name (`sdk` / `require_sdk`), answering `None` on a
+gateway whose SDK is older than App Kit level 44 (`REQUIRED_SDK_LEVEL`).
+Everything else comes from the App Kit context the hooks are handed, bound once
+(`sage_lib/_host.py`, `bind` / `seam`). `tests/test_no_host_imports.py` pins all of
+it: no other host name, no lookup of an arbitrary module, every SDK name published
+at or below the required level, and no read of the dashboard state.
+`register_routes` reports what a gateway lacks through `ctx.health`
+(`backend/_host.py`, `capability_issues`).
 
-| Built-in import | Where | Seam it needs |
+| Built-in reach | Public replacement | Without it |
 |---|---|---|
-| `kiro_crew.acp.runtime.AcpRuntime`, `kiro_crew.acp.types` (`EVENT_*`, `STOP_REASON_*`, `PROVIDER_LABEL_DEFAULT`), `kiro_crew.acp_backends` (backend ids, `backend_from_stored`, `resolve_selected_backend`) | `sage_lib/review_pool.py:52-67`, `followup.py:55` | A headless app-worker session API: spawn one runtime for a batch, one session per task, stream text/tool/permission/complete events, keep a transcript resumable. Without it no review starts. |
-| `kiro_crew.permission_floor.refusal_for` / `OUTCOME_REJECTED_TRANSPORT_FLOOR`, `kiro_crew.llm_helpers._steer_host_deny`, `kiro_crew.constants.DENY_CAUSE_POLICY`, `kiro_crew.sel.sel().log_tool_invocation` | `sage_lib/review_pool.py:69`, `:113`, `:118-119` | The same session API carrying the host's permission floor and per-tool audit, so an app worker cannot approve a tool the host would refuse. Without the floor every tool is refused; without the log, too. |
-| `kiro_crew.agent_sdk.capabilities_for`, `kiro_crew.agent_sdk.drivers.acp.build_acp_provider`, `kiro_crew.session_pid.register_protected_pid` / `unregister_protected_pid` | `sage_lib/review_pool.py` `_client_spawnable`, `_start_review_client` | The same worker API for a backend the shared runtime does not serve (`claude`, `opencode`, ...): one provider per task, its PID kept out of the orphan sweep while it runs. A host missing any of the four keeps that backend on the kiro-cli fallback, with the one warning. |
-| `kiro_crew.shared_crew.admission.OperationKind`, `shared_crew.turn_gate.run_admitted_or_raise` | `sage_lib/review_pool.py:749-750` | Fair admission for an app's background turns. Without it the review is refused. |
-| `kiro_crew.workspace_cli_settings.workspace_cli_settings_lock`, `kiro_crew.kiro_cli.resolve_kiro_cli`, `kiro_crew.config.paths.kiro_agents_dir`, `kiro_crew.config.loader._stored_agent_value` / `_ABSENT_AGENT_KEY` / `DEFAULT_MODEL`, `kiro_crew.effort.EFFORT_LEVELS`, `kiro_crew.sandbox.SandboxUnavailableError`, `kiro_crew.edition`, `kiro_crew.enterprise_boot.kas_refusal`, `kiro_crew.platform_compat` | `sage_lib/review_pool.py:93-141`, `:185`, `:213`, `:397-405` | Part of the worker API: the effort overlay, the preflight, the backend choice and the sandbox refusal belong to the host. Each falls back to the built-in's standalone behaviour (no overlay, the reviewer default, `"auto"`, the five effort levels, no translation). |
-| `kiro_crew.github_runner` (`resolve_gh`, `run_gh`, `gh_env`) | `sage_lib/discovery.py:40` | A provider-CLI runner seam (trusted binary, minimal env, audited spawn). Without it every `gh` call raises a setup error, as before. |
-| `kiro_crew.config.paths.config_dir`, `kiro_sessions_dir` | `sage_lib/store.py:44`, `followup.py:76` | The data home is `ctx.data_dir`'s grandparent for the in-gateway half; the worker scripts have no context. Without `config_dir` the store reads `KIROCREW_HOME` (else `~/.kiro/crew`), the built-in's fallback; without `kiro_sessions_dir` no transcript is located (no follow-up). |
-| `kiro_crew.platform_compat` (`restrict_to_owner`, `file_lock`, `open_create_or_existing`, `is_link_or_junction`), `kiro_crew.owner_only_files.ensure_directory`, `kiro_crew.atomic_write` (`replace_with_retry`, `anchored_parent`, `refuse_linked_parent`, `read_json_or`, `atomic_write`, `read_bytes_with_retry`), `kiro_crew.pinned_fs` (`pin_parent`, `supports_pinned_walk`), `kiro_crew.user_json.loads_user_json`, `kiro_crew.hooks.safe_read_file_bytes_nolink` | `sage_lib/store.py:51-137`, `:735`; `results.py:21`; `report.py:35`; `review_driver.py:65`; `followup.py:60`; `learning.py:47`; `backend/routes.py:49-54`; `backend/routes_parts/namespaces.py:259` | A public owner-only, link-safe file helper SDK. See gap 7 for what each fallback drops. |
-| `kiro_crew.security.redact_credentials`, `redact_exfiltration_urls` | `sage_lib/store.py:717`, `review_driver.py:57`, `pipeline.py:29`, `learning.py:643` | `ctx.scrub` covers the in-gateway half, but the same redactor runs in the worker's scripts, which have no context; a scrub entry point for an app's child processes would let both use the seam. Without it the text is withheld. |
-| `kiro_crew.loopback_http.loopback_urlopen`, `kiro_crew.config.loader.read_local_secret`, and the gateway's `/api/artifacts` with the internal secret | `sage_lib/review_driver.py:87`, `:145-223`, `:770` | An artifact-publish seam. Today the report archive dials the gateway's own API on loopback with its internal credential. Without the resolver no credential is sent and no report is archived (the inline report is unaffected). |
-| `kiro_crew.model_registry.display_list("claude_code")` | `backend/routes_parts/settings.py:53` | A model-list seam. Without it the settings page offers only "Default (agent config)". |
-| `kiro_crew.dashboard.chat_folder_order.next_folder_order`, `kiro_crew.dashboard.mate_folders.home_owner_of`; `state.mutate_folders`, `state.sessions.seed_conversation` / `resumable_sid`, `state._slots`, `state.notify` | `backend/routes.py:354-510`, `routes_parts/review_runs.py:281-300`, `routes_parts/publishing.py:156-168` | A session-resume seam (seed a named chat session's resume and file it), a slot-existence read, and a notification seam (`ctx.events` publishes to the app's own subscribers, not the bell). |
-| `kiro_crew.config.loader.KiroCrewConfig` (`dashboard.gitlab_hosts`) | `sage_lib/adapters.py` `_is_gitlab_host` | A read of the operator's provider host lists. It only words a refused repo: a self-managed GitLab host the dashboard lists is named as GitLab instead of pointing at `github_hosts`. Without it only gitlab.com is named; nothing is admitted either way. |
-| `kiro_crew.artifacts._SLUG_RE`, `kiro_crew.slugs.refused_slug_char` | `sage_lib/report.py:30`, `learning.py:48` | Small; restated or degraded (see above). |
+| `acp.runtime.AcpRuntime`, `acp.types`, `acp_backends`, `agent_sdk.capabilities_for`, `agent_sdk.drivers.acp.build_acp_provider`, `session_pid`, `permission_floor`, `llm_helpers._steer_host_deny`, `sel`, `shared_crew` admission, `workspace_cli_settings`, `kiro_cli`, `config.loader` agent reads, `effort`, `sandbox`, `edition`, `lts_boot` | `ctx.turns.pool().run(..., unattended=True)` (levels 38, 43, 44) and `ctx.turns.run_oneshot` (level 2), behind `permissions.agentTurns` and `permissions.unattended` | No review or merge starts; the preflight and health say why |
+| `github_runner` | `ctx.github_cli` (level 32), `permissions.githubCli` | Every `gh` read and the poster refuse with a setup reason |
+| `config.paths.config_dir` | `ctx.data_home` (level 26); a script run outside the gateway reads `KIROCREW_HOME`, else `~/.kiro/crew` | The standalone resolution |
+| `config.paths.kiro_sessions_dir`, `dashboard` session map and folders | `ctx.chat_launch.prepare` (level 40), `PooledTurn.resume` | No follow-up is offered |
+| `loopback_http`, `config.loader.read_local_secret`, the internal secret | `ctx.app_token()` and `ctx.gateway_origin()` (level 5) on `=/api/artifacts` and the app's own namespace | No report is archived; the in-app report is unaffected |
+| `state.notify` | `POST /api/notifications/push`, `notifications.channels` | No bell notification |
+| `model_registry` | `ctx.model_list(request)` (level 26), SDK `is_model_picker_id` (level 26) | The page offers only "Default (agent config)" |
+| `config.loader.KiroCrewConfig` (`dashboard.gitlab_hosts`) | SDK `gitlab_hosts()` (level 22) | Only gitlab.com is worded as GitLab |
+| `security.redact_credentials`, `redact_exfiltration_urls` | SDK `scrub_outbound` (level 7), the `ctx.scrub.outbound` pass | The text is withheld (`[REDACTED: redaction unavailable]`) |
+| `hooks.safe_read_file_bytes_nolink` | SDK `read_bytes_nofollow` (level 7) | The read is refused |
+| `platform_compat` (`restrict_to_owner`, `file_lock`, `open_create_or_existing`, `is_link_or_junction`), `owner_only_files.ensure_directory`, `atomic_write` (`atomic_write`, `replace_with_retry`, `read_bytes_with_retry`, `read_json_or`), `pinned_fs` (`pin_parent`, `supports_pinned_walk`) | The SDK names of the same job: `restrict_to_owner`, `replace_with_retry`, `read_bytes_with_retry` (21), `open_create_or_existing` (22), `file_lock`, `is_link_or_junction`, `ensure_owner_only_dir`, `atomic_write` (7), `pin_parent`, `supports_pinned_walk`, `PinnedPathRefusal` (14) | The standalone fallback each module names; the consolidation lock refuses |
+| `atomic_write.anchored_parent`, `refuse_linked_parent`, `platform_compat.remove_with_retry`, `user_json.loads_user_json`, `slugs.refused_slug_char`, `artifacts._SLUG_RE`, `dashboard.chat_folder_order`, `mate_folders` | This app's own code: the link refusal and the lexical anchor below the data home (`store._trust_anchor`, with the SDK's link check), the Windows sharing-violation retry of a tree delete (`store.remove_tree`), the BOM-tolerant JSON read, the namespace character reporter and the slug grammar restated (each pinned equal to the gateway's in `tests/test_host_seams.py`); the follow-up folder is the gateway's (`ctx.chat_launch.prepare`) | Not needed |
 
 ## Remaining gaps
 
@@ -188,27 +194,25 @@ above), refuses. `register_routes` reports what is missing through `ctx.health`
    `/api/source/pull-request`. A refusal keeps the gateway's sentence and its raw
    body (`SourceApiError`), so the sign-in hint and the other markers read the
    same as on the built-in.
-4. **The review worker is driven through Kiro Crew's private ACP runtime** (see
-   the table above). A refactor of `AcpRuntime`, the permission floor, the SEL
-   or the admission gate can break reviews silently; `minKiroCrewVersion`, the
-   capability report and the fail-closed fallbacks are the only guards. A
-   headless app-worker session API would remove all of it.
-5. **The reviewer agent.** Reviews run as `code-review-sage-reviewer` when a spec
-   of that name is installed, else as `kirocrew`, as the built-in did; neither
-   ships a reviewer agent, so in practice it is `kirocrew`. Shipping one from
-   this app (`agents/`) would change the agent every existing follow-up resumes
-   under; left as is for this wave.
-6. **Report archive and notifications reach the dashboard internally** (the
-   loopback `/api/artifacts` with the internal credential, `state.notify`). See
-   the table; seams: artifact publish, owner notification.
-7. **File helper drift.** Where the gateway lacks a helper, the fallbacks keep
-   the built-in's standalone behaviour or refuse: `os.replace` without the
-   Windows sharing-violation retry, a plain `chmod 0600` without a Windows DACL,
-   no planted-link walk on the ancestor chain, no cross-process layout lock, a
-   staged rename without the host's access-control carry-over
-   (`backend/_host._fallback_atomic_write`), and a refused read where the
-   link-safe reader is missing. A public file helper in the SDK would remove the
-   copies.
+4. **The review runtime: closed.** A review is an unattended pooled turn of this
+   app's own reviewer agent (`ctx.turns`, levels 38 and 44). The engine is the
+   gateway's to judge: an unattended task runs only on an engine whose
+   permission requests are known, by its positive identity. On KAS, Kiro Crew's
+   default, a review runs. On Kiro CLI it is refused before a session opens,
+   because Kiro CLI reads files inside the session's folder without asking, so
+   an unattended read could not be held to the work dir; on any other engine
+   (claude, opencode, goose, pi, deepseek, copilot, strands) it is refused
+   too. The app words both refusals (`review_pool.KIRO_CLI_UNSUPPORTED_MESSAGE`,
+   `ENGINE_UNSUPPORTED_MESSAGE`), and the page shows them in every locale. The
+   built-in reviewed on every engine, through its own runtime.
+5. **The reviewer agent: closed.** This app ships `code-review-sage-reviewer`
+   (`agents/`): a read and a search, nothing pre-approved. A follow-up the
+   built-in kept named `kirocrew`, and is not offered (gap 1).
+6. **Report archive and notifications: closed.** The app token's create on
+   `=/api/artifacts` and the own-artifact delete; the push route.
+7. **File helpers: closed.** The SDK's helpers, and this app's own code for the
+   few the SDK does not publish (table above). Where the SDK is missing, the
+   fallbacks keep the standalone behaviour or refuse, as before.
 8. **Execution trust.** A built-in's in-gateway Python is exempt from the
    third-party execution gate (`apps/execution.py`, `is_builtin_app`). This copy's
    hooks load only when the operator trusts it (`agent.apps_trusted`, or
@@ -235,7 +239,8 @@ above), refuses. `register_routes` reports what is missing through `ctx.health`
 13. **Author.** `app.json` keeps `"author": "kirocrew"`, the built-in's value; the
     catalog's publish step refuses a manifest-asserted reserved author, so
     attribution is stated on the catalog row.
-14. **Built-in-only references left in core.** `security_posture.py:1158-1180`
+14. **Built-in-only references left in core** (they go with the core copy, in the
+    Kiro Crew change that pins this release). `security_posture.py:1158-1180`
     (the sage paths), the `github_runner.py:7` docstring, the gate rows in
     `test/test_transport_permission_floor.py:803`,
     `test/test_surface_deny_notice_sites.py:151`,
@@ -256,7 +261,9 @@ Each change that landed on the built-in after the port (Kiro Crew `main` after
 
 | Kiro Crew | What a user sees | Here |
 |---|---|---|
-| kirodotdev/KiroCrew#46566 | After Draft all, the Draft review section shows the draft this run just posted instead of "No draft review on this pull request.", without reopening the pull request. A pending draft the run did not create is still refused for publishing | `ui/src/components/DraftReviewActions.tsx`; `ui/tests/CodeReviewSagePublish.test.tsx` |
+| kirodotdev/KiroCrew#45506 | The built-in declares the `gh` commands it runs (`permissions.githubCli`), so the gateway can run them for the app | `app.json`, `tests/fixtures/builtin-app.json` (twin #10); `tests/test_github_cli_catalog.py`, ported from the built-in's own test |
+| kirodotdev/KiroCrew#45646 | The gateway hands `gh` the host it checked; the built-in's catalog test holds each argv to be already canonical | `tests/test_github_cli_catalog.py` |
+| kirodotdev/KiroCrew#46566 (merged as kirodotdev/KiroCrew#46588) | After Draft all, the Draft review section shows the draft this run just posted instead of "No draft review on this pull request.", without reopening the pull request. A pending draft the run did not create is still refused for publishing | `ui/src/components/DraftReviewActions.tsx`; `ui/tests/CodeReviewSagePublish.test.tsx` |
 | kirodotdev/KiroCrew#38781 | A pinned GitHub Enterprise repository keeps its host, so opening it from the repository switcher queries that Enterprise instance instead of github.com. Repositories with the same owner/name on different GitHub hosts remain separate, and existing pins without a host continue to mean github.com | `sage_lib/discovery.py`, `backend/routes_parts/repos.py`, `ui/src/lib/repoIdentity.ts`, `ui/src/context.tsx`, `ui/src/components/RepoSwitcher.tsx`, `ui/src/components/AddReposModal.tsx`; `tests/test_discovery.py`, `tests/test_paste_pr_link.py`, `tests/test_user_repos.py`, `ui/tests/CodeReviewSageAddRepos.test.tsx`, `ui/tests/CodeReviewSageChangeKey.test.tsx`, `ui/tests/CodeReviewSagePersist.test.tsx` |
 | kirodotdev/KiroCrew#31145 (part of kirodotdev/KiroCrew#22196) | With `agent.acp_backend` set to a backend the shared review runtime cannot drive but a per-session client can (`claude`, `opencode`, `goose`, `pi`, `deepseek`, `copilot`, `strands`), each review runs on that backend instead of on kiro-cli with a warning, and an LTS build runs it there instead of refusing it. Each in-flight review is its own process, under the same concurrency cap and the same `review.effort`, with temporary memory, and is stopped when the app is disabled. No follow-up chat is offered for such a review | `sage_lib/review_pool.py`; `tests/test_review_pool.py`, `tests/test_review_pool_lts_floor.py`, `tests/test_followup.py`, `tests/test_host_seams.py` |
 | kirodotdev/KiroCrew#33491 | A repository on gitlab.com or on a GitLab host the dashboard lists is refused with a sentence that names it as GitLab, and Add repository takes a remote as `git remote -v` prints it (`git@host:group/repo.git`) | `sage_lib/adapters.py`, `backend/routes_parts/repos.py`, `backend/routes_parts/review_runs.py`, `ui/src/components/AddReposModal.tsx`; `tests/test_adapters.py`, `tests/test_add_repo_remote.py`, `ui/tests/CodeReviewSageAddRepos.test.tsx` |
@@ -284,9 +291,13 @@ backend/
     settings.py         # review settings: model, effort, namespaces, concurrency
     namespaces.py       # learning namespaces, learnings view, consolidation
   _compose.py           # runs the parts on the facade's namespace
-  _host.py              # App Kit context, owner gate, audit, gateway helpers
-sage_lib/               # the review engine (also run as scripts by the worker)
-  _host.py              # the one place gateway names are looked up
+  _host.py              # owner gate, audit, the SDK file helpers, capability report
+sage_lib/               # the review engine (its scripts also run from a person's chat)
+  _host.py              # the bound context and the backend SDK lookup, nothing else
+  review_pool.py        # each review task as one unattended pooled turn (ctx.turns)
+  workspace.py          # a task's work dir, prepared by the app before the task
+  gateway_api.py        # the app-token routes: the report archive, its prune, the bell
+agents/                 # code-review-sage-reviewer, the reviewer the pool runs
 skills/                 # sage-review, learn-from-sage (byte for byte)
 ui/                     # the page: src/, i18n/, the committed dist/index.mjs
 tests/                  # the backend suite (Kiro Crew as a pinned test dependency)
@@ -336,21 +347,22 @@ the progress. The effect now waits for the re-read
 | The app's own `tests/test_*.py` (41 files) | `tests/`, same names | Imports name the app as the package `code_review_sage` (registered by `tests/conftest.py` over the repository root) instead of `kiro_crew.apps.builtins.code_review_sage` or a bare `sage_lib`; private copies of the routes load inside that package (`tests/backend_routes_helpers.py`); route registration goes through `tests/harness.py` (`mount`), which serves `register_routes(ctx)` and the lifecycle hooks the way the gateway does. The conftest pins the data home, the kiro home and the workspace, and binds the host's own `AppContext`, so the owner gate is the real one. `test_a_disabled_app_answers_nothing` became `test_a_shut_down_app_starts_no_follow_up`; `TestNoBareLibNamespacePollution` now also pins that no bare `sage_lib` is registered. |
 | `test/test_routes_parts_sage_composition_contract.py` | `tests/test_routes_parts_composition_contract.py` | Resolves relative imports before checking them; the corpus is this repository's suite; dropped the Kiro Crew leaf-scope gate case. |
 | `test/test_sage_backend_routes_coverage.py` | `tests/test_backend_routes_coverage.py` | The audit is patched on the facade's `sel`; registration is tested through the hooks. |
-| `test/test_review_driver_loopback.py` | same name | The fallback opener is a named function now, so it is called directly instead of re-executing the module head. |
-| The sage cases of `test/test_instance_credential_pairing.py` | `tests/test_review_driver_credential_pairing.py` | Plus: a host without the resolver sends no credential. |
+| `test/test_review_driver_loopback.py`, the sage cases of `test/test_instance_credential_pairing.py` | Removed, with the loopback call and the internal secret they tested | `tests/test_gateway_api.py` pins the app-token archive, the own-report prune and the push. |
+| The built-in's `tests/test_github_cli_catalog.py` | `tests/test_github_cli_catalog.py` | Every argv this app's code builds, the poster's two writes included, is a declared command, already canonical, and every declared command is built. |
 | The sage cases of `test/test_chat_folder_created_at.py`, `test_windows_replace_retry_sweep.py`, `test_security_source_scan_invariants.py`, `test_transport_permission_floor.py`, `test_surface_deny_notice_sites.py` | `tests/test_ported_core_cases.py` | The same assertions over this repository's files. |
-| (none) | `tests/test_host_seams.py`, `tests/test_no_host_imports.py`, `tests/test_manifest_contract.py` | Every fail-closed path above and the capability report; only `_host` lookups reach `kiro_crew`; manifest parity, the skills' digests, the bundle's imports, the hooks loading through the gateway's module loader, no hardcoded model id, an adoptable tree. |
+| (none) | `tests/test_host_seams.py`, `tests/test_no_host_imports.py`, `tests/test_manifest_contract.py` | Every fail-closed path above and the capability report; only the backend SDK is named; manifest parity, the reviewer agent, the skills' digests, the bundle's imports, the hooks loading through the gateway's module loader, no hardcoded model id, an adoptable tree. |
+| (none) | `tests/test_review_pool.py`, `tests/test_workspace.py`, `tests/test_followup.py` | What a review asks of the pool (the agent, the work dir, the allowlist, unattended, the model and effort, the bound, the feed), the engine refusals and their wording, the work dir's files, and the gateway's resume record kept beside the run. `tests/host_seam_fakes.py` stands the seams in. |
 | `website/src/test/CodeReviewSage*`, `codeReviewSage*`, `Sage*`, `api.coverage.test.ts` | `ui/tests/`, same names | Run by vitest on jsdom with stand-ins for the host SDK (`ui/tests/stubs/`, plus a router and catalog stand-in). The selects are native in the stand-in, and the SDK's `PullRequestPanel` is a stand-in that renders what it finds under the shared query key. `CodeReviewSagePublish`, `CodeReviewSagePrSource` and the pull-request cases of `CodeReviewSageShell` are the built-in's, over `sourceApi`; `CodeReviewSageReviewChat` creates through the launcher's `createChat` stand-in, and pins the older-host Continue-only panel (gap 1). |
 | (none) | `ui/tests/externalSeams.test.tsx` | Catalog coverage and fallback, the scoped transport and its error mapping, the menu and focus-trap stand-ins, the older-host fallbacks. |
 
 ## What Kiro Crew keeps doing
 
-The release that adds adoption still ships the built-in. A user's built-in
-record moves onto this repository at the commit Kiro Crew pins, on the restart
-after the tree is fetched and verified; a record that cannot move keeps running
-the built-in copy, unchanged. Gap 1 closed with App Kit seam level 10, so the pin
-for this app names `minAppSdkLevel` 10 (the manifest's `chatLaunch`): a host
-below it keeps the built-in.
+A user's built-in record moves onto this repository at the commit Kiro Crew pins,
+on the restart after the tree is fetched and verified. Release 0.9.7 is the one
+Kiro Crew pins when it deletes its built-in copy, with `minAppSdkLevel` 44 (the
+unattended pooled turn): a host below it cannot adopt this pin and keeps the
+release it has. The built-in's manifest already declares every permission this
+copy declares (kirodotdev/KiroCrew#46944), so the adoption is no widening.
 
 ## Release handoff: one commit for both pins
 

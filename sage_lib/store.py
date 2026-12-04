@@ -24,6 +24,7 @@ Run ``python3 sage_lib/store.py --ensure`` to create/repair the layout and seed
 from __future__ import annotations
 
 import argparse
+import asyncio
 import contextlib
 import errno
 import json
@@ -33,68 +34,107 @@ import re
 import shutil
 import stat
 import tempfile
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-# Canonical KiroCrew data-root accessor. Imported at module top but kept guarded
-# so the store stays importable standalone (outside the KiroCrew runtime) — the
-# fallback mirrors ``config_dir()``'s default of ``~/.kiro/crew``, honoring
-# ``KIROCREW_HOME`` when it is set.
+# The gateway's file guards, from the public backend SDK (``_host.sdk``). Each is
+# looked up when this module loads, so the store stays importable standalone
+# (outside the Kiro Crew runtime); standalone then falls back exactly as each
+# comment below says.
 if __package__:
     from . import _host
 else:  # pragma: no cover - run as a script (`<python> sage_lib/store.py`): sage_lib/ is sys.path[0]
     import _host  # type: ignore[no-redef]
 
-_config_dir = _host.attr("kiro_crew.config.paths", "config_dir")
+# Owner-only lockdown: a raw ``os.chmod`` cannot express one on Windows (see
+# ``restrict_to_owner``). SDK level 21.
+_runtime_restrict = _host.sdk("restrict_to_owner")
 
-# Owner-only lockdown, same guard shape as ``config_dir`` above: a raw
-# ``os.chmod`` cannot express one on Windows (see ``restrict_to_owner``).
-_runtime_restrict = _host.attr("kiro_crew.platform_compat", "restrict_to_owner")
+# Cross-process exclusion for the self-heal. The gateway's helper is what carries the
+# platform split -- ``fcntl.flock`` on POSIX, ``msvcrt.locking`` on Windows -- and
+# both fail CLOSED past their ceiling, which is the property :func:`layout_lock`
+# needs: seeding without the lock is the exact fail-open it exists to prevent.
+# Standalone then has no exclusion, exactly as it has no owner-only lockdown and no
+# confinement.
+_runtime_file_lock = _host.sdk("file_lock")
+_runtime_open_creating = _host.sdk("open_create_or_existing")
 
-# Cross-process exclusion for the self-heal, same guard shape as the two above.
-# The runtime's helper is what carries the platform split -- ``fcntl.flock`` on
-# POSIX, ``msvcrt.locking`` on Windows -- and both fail CLOSED past their
-# ceiling, which is the property :func:`layout_lock` needs: seeding without the
-# lock is the exact fail-open it exists to prevent. Standalone then has no
-# exclusion, exactly as it has no owner-only lockdown and no confinement.
-_runtime_file_lock = _host.attr("kiro_crew.platform_compat", "file_lock")
-_runtime_open_creating = _host.attr("kiro_crew.platform_compat", "open_create_or_existing")
+# Owner-only directory creation in the data home: standalone creates with the umask
+# default, exactly as it has no owner-only lockdown.
+_runtime_ensure_directory = _host.sdk("ensure_owner_only_dir")
 
-# Owner-only directory creation in the data home, same guard shape: standalone
-# creates with the umask default, exactly as it has no owner-only lockdown.
-_runtime_ensure_directory = _host.attr("kiro_crew.owner_only_files", "ensure_directory")
-
-# The parse every hand-edited JSON reader shares: one leading UTF-8 byte-order mark
-# (Notepad "UTF-8 with BOM", PowerShell 5.1 ``Set-Content -Encoding UTF8``) is not
-# content. Same guard shape: standalone drops the same one mark itself.
-_loads_user_json = _host.attr("kiro_crew.user_json", "loads_user_json")
-if _loads_user_json is None:  # pragma: no cover - standalone fallback
-
-    def _loads_user_json(text: str) -> Any:
-        return json.loads(text.removeprefix("\ufeff"))
+# A link or junction, the way the gateway tells one (SDK level 7). Standalone asks
+# ``os.path.islink``, which misses a Windows junction.
+_runtime_is_link = _host.sdk("is_link_or_junction")
 
 
-# The by-name publish's Windows sharing-violation retry, same guard shape:
-# standalone renames once, as it did before.
-_replace = _host.attr("kiro_crew.atomic_write", "replace_with_retry") or os.replace
+def _is_link(path: str | os.PathLike) -> bool:
+    if _runtime_is_link is not None:
+        return bool(_runtime_is_link(path))
+    return os.path.islink(path)  # pragma: no cover - standalone fallback
 
-# The user-initiated tree deletes' Windows sharing-violation retry, same guard
-# shape: standalone removes once with ``shutil.rmtree``, as before.
-_runtime_remove_with_retry = _host.attr("kiro_crew.platform_compat", "remove_with_retry")
+
+def _loads_user_json(text: str) -> Any:
+    """Parse hand-edited JSON: one leading UTF-8 byte-order mark is not content.
+
+    Notepad's "UTF-8 with BOM" and PowerShell 5.1's ``Set-Content -Encoding UTF8``
+    both write one, and ``json.loads`` refuses it.
+    """
+    return json.loads(text.removeprefix("\ufeff"))
+
+
+# The by-name publish's Windows sharing-violation retry (SDK level 21): standalone
+# renames once.
+_replace = _host.sdk("replace_with_retry") or os.replace
+
+#: Windows sharing (32) and lock (33) violations: another process holds a file open.
+#: Both clear once that process closes the handle.
+_SHARING_VIOLATION_WINERRORS = (32, 33)
+#: A bounded wait for a holder to let go: about three seconds in total.
+_REMOVE_MAX_ATTEMPTS = 15
+_REMOVE_BACKOFF_SECONDS = 0.2
+
+
+def _on_event_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
 
 
 def remove_tree(path: Path, *, retry_hint: str) -> None:
     """Remove the directory tree at *path*, waiting out a briefly held Windows file.
 
-    Through the gateway's ``remove_with_retry`` (about three seconds for WinError
-    32/33, then a ``PermissionError`` naming the held file and *retry_hint*). A
-    thread that runs an event loop gets no wait, and POSIX never needed one.
+    On Windows, deleting a file another process holds open raises
+    ``PermissionError`` with ``winerror`` 32 (or 33 for a byte-range lock). Each
+    retry resumes on what is left, for about three seconds, then a
+    ``PermissionError`` names the held file followed by *retry_hint*. Every other
+    error, and every error on POSIX (which unlinks open files), propagates at once.
+    A link or junction at *path* is unlinked, never traversed. A thread that runs an
+    event loop gets no wait.
     """
-    if _runtime_remove_with_retry is not None:
-        _runtime_remove_with_retry(path, retry_hint=retry_hint)
-    else:
-        shutil.rmtree(path)
+    for attempt in range(_REMOVE_MAX_ATTEMPTS):
+        try:
+            if _is_link(path):
+                try:
+                    os.unlink(path)
+                except (IsADirectoryError, PermissionError):
+                    os.rmdir(path)  # a Windows junction is removed as a directory
+            else:
+                shutil.rmtree(path)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in _SHARING_VIOLATION_WINERRORS:
+                raise
+            held = exc.filename or str(path)
+            if attempt == _REMOVE_MAX_ATTEMPTS - 1 or _on_event_loop():
+                raise PermissionError(
+                    exc.errno, f"{held} is held open by another process. {retry_hint}"
+                ) from exc
+            time.sleep(_REMOVE_BACKOFF_SECONDS)
 
 
 def _open_creating(name: str, flags: int, mode: int, dir_fd: int | None = None) -> int:
@@ -107,51 +147,49 @@ def _open_creating(name: str, flags: int, mode: int, dir_fd: int | None = None) 
     are spelled here only for standalone use. *flags* carries no create bits.
     """
     if _runtime_open_creating is not None:
-        return _runtime_open_creating(name, flags, mode, dir_fd=dir_fd)
+        return int(_runtime_open_creating(name, flags, mode, dir_fd=dir_fd))
     try:  # pragma: no cover - standalone fallback
         return os.open(name, flags | os.O_CREAT | os.O_EXCL, mode, dir_fd=dir_fd)
     except FileExistsError:  # pragma: no cover - standalone fallback
         return os.open(name, flags, mode, dir_fd=dir_fd)
 
 
-# The ancestor chain, in the two halves that need different mechanisms, both
-# taken from the runtime rather than reimplemented here. Same guard shape as
-# ``config_dir`` above, so the store stays importable standalone; standalone
-# then has no confinement, exactly as it has no owner-only lockdown.
+# The ancestor chain, in the two halves that need different mechanisms.
 #
-# ``refuse_linked_parent`` covers a link ALREADY sitting on the chain, which is
-# the shape an attacker can set up at leisure. It carries the anchor policy
-# (the runtime's own data roots, shallowest match, and a walk up to the first
-# existing ancestor for a path outside them all), so a caller-supplied ``root``
-# outside the data home is judged rather than silently exempted.
+# :func:`refuse_linked_parents` covers a link ALREADY sitting on the chain, which is
+# the shape an attacker can set up at leisure: below the trust anchor (the Kiro Crew
+# data home, see :func:`_trust_anchor`) every component is tested,
+# root-first, with the gateway's own link check.
 #
-# ``pin_parent`` covers a component swapped mid-walk, with one ``openat`` per
-# component and ``O_NOFOLLOW`` on each, which no single by-name open can do.
-# Neither half subsumes the other: the pin is handed a path it opens by name, so
-# it needs the chain it walks to be named lexically below the trust anchor
-# (``anchored_parent``) rather than resolved, and the refusal is a stat and so
-# loses a race with a planted link.
-_runtime_anchored_parent = _host.attr("kiro_crew.atomic_write", "anchored_parent")
-_runtime_refuse_linked = _host.attr("kiro_crew.atomic_write", "refuse_linked_parent")
-
-_runtime_pin_parent = _host.attr("kiro_crew.pinned_fs", "pin_parent")
-_runtime_supports_pinned_walk = _host.attr("kiro_crew.pinned_fs", "supports_pinned_walk")
+# ``pin_parent`` (SDK level 14) covers a component swapped mid-walk, with one
+# ``openat`` per component and ``O_NOFOLLOW`` on each, which no single by-name open
+# can do. Neither half subsumes the other: the pin is handed a path it opens by
+# name, so it needs the chain it walks to be named lexically below the trust anchor
+# (:func:`anchored_parent`) rather than resolved, and the refusal is a stat and so
+# loses a race with a planted link. Standalone has no pinned walk, exactly as it has
+# no owner-only lockdown.
+_runtime_pin_parent = _host.sdk("pin_parent")
+_runtime_supports_pinned_walk = _host.sdk("supports_pinned_walk")
+_PinnedPathRefusal = _host.sdk("PinnedPathRefusal")
 
 APP_NAME = "code-review-sage"
 
+logger = logging.getLogger(__name__)
+
 
 def crew_home() -> Path:
-    """Resolve the active KiroCrew data root.
+    """Resolve the active Kiro Crew data root.
 
-    Delegates to ``kiro_crew.config.paths.config_dir()`` when the runtime is
-    importable (so it follows the ``~/.kiro/crew`` root and honors
-    ``KIROCREW_HOME`` uniformly, including the one-time legacy-home migration).
-    Falls back to a standalone resolution when run outside the KiroCrew package.
+    The gateway's own answer when this runs under it (``ctx.data_home``, App Kit level
+    26, read off the bound context). Run as a script, the child of the gateway's
+    interpreter carries ``KIROCREW_HOME`` when the operator relocated the home, else
+    the home is ``~/.kiro/crew``.
     """
-    if _config_dir is not None:
-        return _config_dir()
-    home = os.environ.get("KIROCREW_HOME")
-    return Path(home) if home else Path.home() / ".kiro" / "crew"
+    home = _host.data_home()
+    if home is not None:
+        return home
+    env = os.environ.get("KIROCREW_HOME")
+    return Path(env) if env else Path.home() / ".kiro" / "crew"
 
 
 # Sensitive-path globs feed the deterministic blast-radius extractor. Kept here
@@ -311,16 +349,95 @@ _CAN_PIN_DIR = (
 _CHAIN_PROBE = ".chain-probe"
 
 
+def _resolved_or_none(path: Path) -> Path | None:
+    try:
+        return path.resolve(strict=False)
+    except (OSError, RuntimeError):
+        return None
+
+
+def _trust_anchor(parent: Path) -> tuple[Path, tuple[str, ...]] | None:
+    """Split *parent* into ``(anchor, the names below it)``, or ``None``.
+
+    The anchor is the Kiro Crew data home (:func:`crew_home`), where "a link here is
+    not ours" starts being true: at or ABOVE it a link is the operator's own layout
+    (a symlinked ``$HOME``, a data home relocated onto another disk), and BELOW it
+    every directory this app writes is one it created itself. The anchor comes back
+    in *parent*'s own LEXICAL namespace with the names below it, so
+    ``anchor.joinpath(*names) == parent``. Containment is tried lexically first and
+    only then against the resolved parent: for a path lexically inside the home the
+    lexical reading is the truthful one, while its resolved form may have been bent
+    elsewhere by exactly the link this guard looks for.
+    """
+    root = Path(os.path.abspath(crew_home()))
+    lexical = parent if parent.is_absolute() else Path(os.path.abspath(parent))
+    for candidate in (lexical, _resolved_or_none(lexical)):
+        if candidate is None:
+            continue
+        if candidate != root and root not in candidate.parents:
+            continue
+        depth = len(candidate.parts) - len(root.parts)
+        names = lexical.parts[len(lexical.parts) - depth :] if depth else ()
+        anchor = lexical.parents[depth - 1] if depth else lexical
+        return anchor, tuple(names)
+    return None
+
+
+def _refuse_if_link(path: Path, component: Path) -> None:
+    if _is_link(component):
+        raise LinkedAncestorRefusal(f"refusing {path}: a directory above it is a link")
+
+
 def refuse_linked_parents(path: str | os.PathLike) -> None:
     """Refuse *path* when a link sits on the chain of directories above it.
 
-    A no-op outside the Kiro Crew runtime, like the owner-only lockdown: the
-    anchor policy lives in the runtime and there is nothing to anchor against
-    without it.
+    Raises :class:`LinkedAncestorRefusal`. Below the trust anchor every component is
+    tested, root-first, with the gateway's own link check (which also sees a Windows
+    junction), and the resolved parent must EQUAL the path rebuilt from the resolved
+    anchor and those names, so a redirect the walk cannot see is refused too. Outside
+    the data home a link cannot be told from the operator's layout, so the walk stops
+    at the first ancestor that already exists. *path* itself is not judged: a rename
+    replaces a link rather than writing through it.
     """
-    if _runtime_refuse_linked is None:  # pragma: no cover - standalone fallback
+    target = Path(path)
+    parent = target.parent
+    split = _trust_anchor(parent)
+    if split is None:
+        for component in (parent, *parent.parents):
+            _refuse_if_link(target, component)
+            if component.exists():
+                return
         return
-    _runtime_refuse_linked(Path(path))
+    anchor, names = split
+    current = anchor
+    for name in names:
+        current = current / name
+        _refuse_if_link(target, current)
+    anchor_resolved = _resolved_or_none(anchor)
+    resolved_parent = _resolved_or_none(parent)
+    if anchor_resolved is None or resolved_parent is None:
+        raise LinkedAncestorRefusal(f"refusing {target}: its parent chain cannot be resolved")
+    if resolved_parent != anchor_resolved.joinpath(*names):
+        raise LinkedAncestorRefusal(f"refusing {target}: its parent resolves somewhere else")
+
+
+def anchored_parent(parent: Path) -> str | None:
+    """*parent* with its trust anchor RESOLVED and the names below it LEXICAL.
+
+    For :func:`pin_record_dir`'s walk, which opens each component by name.
+    Resolving the whole path would follow a link planted below the anchor and hand
+    the walk the link's TARGET; keeping those names lexical makes such a component
+    fail its own ``O_NOFOLLOW`` open instead. ``None`` outside the data home, or when
+    the anchor cannot be resolved.
+    """
+    split = _trust_anchor(Path(parent))
+    if split is None:
+        return None
+    anchor, names = split
+    resolved = _resolved_or_none(anchor)
+    if resolved is None:
+        return None
+    return str(resolved.joinpath(*names))
 
 
 def mkdir_refusing_links(directory: str | os.PathLike) -> Path:
@@ -400,16 +517,19 @@ def pin_record_dir(directory: str | os.PathLike) -> int:
         return os.open(
             str(directory), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | cloexec
         )
-    anchored = (
-        _runtime_anchored_parent(Path(directory))
-        if _runtime_anchored_parent is not None
-        else None
+    anchored = anchored_parent(Path(directory))
+    refused: tuple[type[BaseException], ...] = (
+        (_PinnedPathRefusal,) if isinstance(_PinnedPathRefusal, type) else ()
     )
-    return _runtime_pin_parent(
-        anchored if anchored is not None else str(Path(directory).resolve()),
-        what="sage record",
-        refusal=LinkedAncestorRefusal,
-    )
+    try:
+        return int(
+            _runtime_pin_parent(
+                anchored if anchored is not None else str(Path(directory).resolve()),
+                what="sage record",
+            )
+        )
+    except refused as exc:
+        raise LinkedAncestorRefusal(str(exc)) from exc
 
 
 def _write_all(fd: int, data: bytes) -> None:
@@ -707,14 +827,15 @@ def open_append_nolink(path: str | os.PathLike) -> int:
     return fd
 
 
-# Optional Kiro Crew redaction. Lives here rather than in `pipeline` because readers
-# outside the posting path need it too, and `pipeline` imports `discovery`, so a
-# reader in `discovery` cannot import `pipeline` back.
-redact_credentials = _host.attr("kiro_crew.security", "redact_credentials")
-redact_exfiltration_urls = _host.attr("kiro_crew.security", "redact_exfiltration_urls")
+# The gateway's outbound redaction (``scrub_outbound``, SDK level 7, the
+# ``ctx.scrub.outbound`` pass for code that holds no context). Lives here rather
+# than in `pipeline` because readers outside the posting path need it too, and
+# `pipeline` imports `discovery`, so a reader in `discovery` cannot import
+# `pipeline` back.
+scrub_outbound = _host.sdk("scrub_outbound")
 
 
-#: What :func:`redact_text` returns when the gateway's redaction passes are missing.
+#: What :func:`redact_text` returns when the gateway's redaction pass is missing.
 REDACTION_UNAVAILABLE = "[REDACTED: redaction unavailable]"
 
 
@@ -722,18 +843,33 @@ def redact_text(text: str) -> str:
     """Scrub credentials + exfiltration URLs from model-written text.
 
     Applied at every boundary where such text leaves this app -- the code-review
-    system it posts to, and the dashboard it renders in. The passes are the
-    gateway's own (``_host``). A host without them gets the text WITHHELD, never
-    passed through: the built-in returned it unredacted when its import failed,
-    which only ever happened outside Kiro Crew, and an external app has no such
-    standalone use.
+    system it posts to, and the dashboard it renders in. The pass is the gateway's
+    own, under its active policy. A host without it, or a pass that fails, gets the
+    text WITHHELD, never passed through.
     """
-    if redact_exfiltration_urls is None or redact_credentials is None:
-        return REDACTION_UNAVAILABLE if text else text
-    return redact_credentials(redact_exfiltration_urls(text)[0])[0]
+    if not text:
+        return text
+    if scrub_outbound is None:
+        return REDACTION_UNAVAILABLE
+    try:
+        cleaned = getattr(scrub_outbound(text), "text", None)
+    except Exception:  # noqa: BLE001 - a pass that fails withholds the text
+        logger.debug("outbound redaction failed", exc_info=True)
+        return REDACTION_UNAVAILABLE
+    return cleaned if isinstance(cleaned, str) else REDACTION_UNAVAILABLE
 
 
-hooks = _host.module("kiro_crew.hooks")
+# The gateway's no-follow read (``read_bytes_nofollow``, SDK level 7). Without it a
+# read is refused rather than allowed to follow a planted link.
+read_bytes_nofollow = _host.sdk("read_bytes_nofollow")
+#: What that read raises for a file over its cap (``FileTooLargeError``, the same
+#: level), caught by every reader here so an oversized file reads as no content, as
+#: each reader documents. Empty, so it catches nothing, on a gateway without it.
+TOO_LARGE: tuple[type[BaseException], ...] = tuple(
+    c
+    for c in (_host.sdk("FileTooLargeError"),)
+    if isinstance(c, type) and issubclass(c, BaseException)
+)
 
 # A record of this app's kind is a small JSON document; anything larger is not one.
 JSON_MAX_BYTES = 4 * 1024 * 1024
@@ -751,11 +887,15 @@ def read_json_nolink(path: Path, within: Path) -> dict | None:
     does not parse to an object. Schema validation is deliberately NOT done here --
     callers hold different schemas, so per-schema checks belong at the typed callers.
     """
-    if hooks is None:  # pragma: no cover - a host without the link-safe reader
+    if read_bytes_nofollow is None:  # pragma: no cover - a host without the no-follow read
         raw: bytes | None = None  # refuse rather than follow a planted link
     else:
-        raw = hooks.safe_read_file_bytes_nolink(
-            str(path), str(within), max_bytes=JSON_MAX_BYTES)
+        try:
+            raw = read_bytes_nofollow(
+                str(path), within_root=str(within), max_bytes=JSON_MAX_BYTES
+            )
+        except TOO_LARGE:
+            raw = None
     if raw is None:
         return None
     try:
@@ -778,11 +918,13 @@ def read_text_nolink(path: Path, within: Path, *, max_bytes: int = JSON_MAX_BYTE
     decodable as UTF-8. Every one of those reads as "no content", which is the same
     thing a caller does with an empty file.
     """
-    if hooks is None:  # pragma: no cover - a host without the link-safe reader
+    if read_bytes_nofollow is None:  # pragma: no cover - a host without the no-follow read
         raw: bytes | None = None  # refuse rather than follow a planted link
     else:
-        raw = hooks.safe_read_file_bytes_nolink(
-            str(path), str(within), max_bytes=max_bytes)
+        try:
+            raw = read_bytes_nofollow(str(path), within_root=str(within), max_bytes=max_bytes)
+        except TOO_LARGE:
+            raw = None
     if raw is None:
         return None
     try:

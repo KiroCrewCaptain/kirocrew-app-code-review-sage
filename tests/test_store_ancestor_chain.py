@@ -20,6 +20,8 @@ import errno
 import json
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -27,19 +29,20 @@ from unittest import mock
 
 from code_review_sage.sage_lib import learning, store
 
+from kiro_crew.testing.links import make_dir_link
 from tests.fixtures import SYMLINKS_OK
 
 
-# The trust anchor is the runtime's own data roots, and a temp directory is
-# outside all of them. Outside every owned root the refusal can only walk up to
-# the first ancestor that already EXISTS -- above that, a link is the operator's
-# layout and not something to judge -- so a test that plants a link inside a
-# pre-existing temp tree would find it deliberately exempt. Pointing one owned
-# root at the temp tree puts the plant BELOW the anchor, which is where a sage
-# record actually lives.
+# The trust anchor is the Kiro Crew data home (``store.crew_home()``, the bound
+# context's ``data_home``), and a temp directory is outside it. Outside the data
+# home the refusal can only walk up to the first ancestor that already EXISTS --
+# above that, a link is the operator's layout and not something to judge -- so a
+# test that plants a link inside a pre-existing temp tree would find it
+# deliberately exempt. Pointing the data home at the temp tree puts the plant
+# BELOW the anchor, which is where a sage record actually lives.
 def _anchor_at(path: Path):
-    """Patch the owned-root resolvers so *path* is the trust anchor."""
-    return mock.patch("kiro_crew.config.paths.data_home", lambda: str(path))
+    """Make *path* the trust anchor, as the data home a gateway would hand."""
+    return mock.patch.object(store, "crew_home", lambda: path)
 
 
 @unittest.skipUnless(SYMLINKS_OK, "planting the attack needs symlink creation")
@@ -107,32 +110,6 @@ class TestPlantedLinkRefusedBeforeTheTreeIsBuilt(unittest.TestCase):
 
         self.assertTrue(target.is_dir())
 
-    def test_every_runtime_import_in_store_has_a_standalone_fallback(self):
-        """A ``kiro_crew`` import outside ``try/except ImportError`` breaks ``store.py --ensure``."""
-        import ast
-
-        tree = ast.parse(Path(store.__file__).read_text(encoding="utf-8"))
-        guarded: set[int] = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Try) and any(
-                h.type is None
-                or (
-                    isinstance(h.type, ast.Name)
-                    and h.type.id in ("ImportError", "ModuleNotFoundError", "Exception")
-                )
-                for h in node.handlers
-            ):
-                for inner in node.body:
-                    guarded.update(id(n) for n in ast.walk(inner))
-        unguarded = [
-            node.lineno
-            for node in ast.walk(tree)
-            if isinstance(node, ast.ImportFrom)
-            and (node.module or "").startswith("kiro_crew")
-            and id(node) not in guarded
-        ]
-        self.assertEqual(unguarded, [])
-
     def test_a_root_outside_the_data_home_still_works(self):
         """Callers pass their own ``root``, and the tests use a temp directory.
 
@@ -145,6 +122,38 @@ class TestPlantedLinkRefusedBeforeTheTreeIsBuilt(unittest.TestCase):
         store.mkdir_refusing_links(target)
 
         self.assertTrue(target.is_dir())
+
+
+class TestStandalone(unittest.TestCase):
+    """The store outside the Kiro Crew runtime: no SDK, every fallback taken."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def test_store_py_ensure_runs_on_a_python_without_kiro_crew(self):
+        """``store.py --ensure`` is a script a Python with no Kiro Crew may run.
+
+        ``-S`` leaves site-packages, and so Kiro Crew, off ``sys.path``, while the
+        script's own directory stays on it for ``import _host``. Every SDK lookup
+        then answers ``None`` and the store takes each standalone fallback.
+        """
+        bare = [sys.executable, "-E", "-S"]
+        probe = subprocess.run(
+            bare + ["-c", "import importlib.util, sys; "
+                    "sys.exit(importlib.util.find_spec('kiro_crew') is not None)"],
+            capture_output=True, timeout=60, cwd=self.tmp,
+        )
+        self.assertEqual(probe.returncode, 0, "Kiro Crew is importable, so this proves nothing")
+        root = self.tmp / "standalone"
+        proc = subprocess.run(
+            bare + [str(Path(store.__file__)), "--ensure", "--root", str(root)],
+            capture_output=True, timeout=60, cwd=self.tmp, encoding="utf-8",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr[-400:])
+        self.assertTrue(json.loads(proc.stdout)["ok"])
+        self.assertTrue((root / "data" / "config.json").is_file())
+        self.assertTrue((root / "data" / "learnings" / "common" / "learned-patterns.md").is_file())
 
 
 @unittest.skipUnless(SYMLINKS_OK, "planting the attack needs symlink creation")
@@ -201,14 +210,14 @@ class TestComponentSwappedAfterTheChainWasResolved(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
 
     def test_a_component_that_becomes_a_link_mid_walk_is_refused(self):
+        if store._runtime_pin_parent is None:  # pragma: no cover - standalone fallback
+            self.skipTest("no pinned walk from the backend SDK")
         impostor = self.tmp / "impostor"
         (impostor / "runs").mkdir(parents=True)
         mid = self.tmp / "data"
         (mid / "runs").mkdir(parents=True)
         target_dir = mid / "runs"
-        real_anchored = store._runtime_anchored_parent
-        if real_anchored is None:  # pragma: no cover - standalone fallback
-            self.skipTest("no runtime anchor policy to wrap")
+        real_anchored = store.anchored_parent
         state = {"planted": False}
 
         # The swap lands after the walk's names are fixed and before it opens
@@ -220,7 +229,7 @@ class TestComponentSwappedAfterTheChainWasResolved(unittest.TestCase):
             mid.symlink_to(impostor)
             return out
 
-        with mock.patch.object(store, "_runtime_anchored_parent", anchor_then_plant):
+        with mock.patch.object(store, "anchored_parent", anchor_then_plant):
             with _anchor_at(self.tmp):
                 with self.assertRaises(OSError) as caught:
                     store.pin_record_dir(target_dir)
@@ -269,9 +278,7 @@ class TestTheWindowBetweenTheRefusalAndTheWalk(unittest.TestCase):
 
     def _plant_after_the_refusal(self, mid: Path, impostor: Path, state: dict):
         """Wrap the refusal so the link lands the instant after it passes."""
-        real_refuse = store._runtime_refuse_linked
-        if real_refuse is None:  # pragma: no cover - standalone fallback
-            self.skipTest("no runtime refusal to wrap")
+        real_refuse = store.refuse_linked_parents
 
         def refuse_then_plant(path):
             real_refuse(path)
@@ -279,7 +286,7 @@ class TestTheWindowBetweenTheRefusalAndTheWalk(unittest.TestCase):
             mid.rename(Path(str(mid) + ".moved"))
             mid.symlink_to(impostor)
 
-        return mock.patch.object(store, "_runtime_refuse_linked", refuse_then_plant)
+        return mock.patch.object(store, "refuse_linked_parents", refuse_then_plant)
 
     @unittest.skipUnless(store._CAN_PIN_DIR, "the window is only closed by a pinned walk")
     def test_a_link_planted_inside_the_window_is_refused_below_the_anchor(self):
@@ -318,6 +325,103 @@ class TestTheWindowBetweenTheRefusalAndTheWalk(unittest.TestCase):
 
         self.assertTrue(state["planted"], "the plant never ran, so this proved nothing")
         self.assertEqual((impostor / "runs" / "record.json").read_bytes(), b"payload")
+
+
+class TestTheTrustAnchorIsTheDataHome(unittest.TestCase):
+    """Where "a link here is not ours" starts: the data home the gateway hands.
+
+    At or above it a link is the operator's own layout (a symlinked ``$HOME``, a
+    home relocated onto another disk) and keeps working; below it every directory
+    is one Kiro Crew or this app created, so a link there is a plant. The anchor is
+    the data home itself, not this app's data directory, so a plant between the two
+    is refused too. ``make_dir_link`` stages a junction on Windows (which needs no
+    privilege) and a symlink elsewhere, so nothing here is skipped.
+    """
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def test_a_plant_between_the_data_home_and_the_app_is_refused_unpatched(self):
+        """Nothing patched: the bound context's data home is the anchor."""
+        home = store.crew_home()
+        home.mkdir(parents=True, exist_ok=True)
+        impostor = self.tmp / "impostor"
+        impostor.mkdir()
+        make_dir_link(home / "apps", impostor)
+
+        with self.assertRaises(store.LinkedAncestorRefusal):
+            store.ensure_layout()
+
+        self.assertEqual(list(impostor.iterdir()), [])
+
+    def test_a_link_at_the_data_home_itself_is_the_operators_layout(self):
+        real_home = self.tmp / "real-home"
+        real_home.mkdir()
+        home = self.tmp / "home"
+        make_dir_link(home, real_home)
+        parent = home / "data" / "runs" / "r1"
+
+        with _anchor_at(home):
+            store.mkdir_refusing_links(parent)
+            store.atomic_write_locked(parent / "record.json", b"payload")
+
+        landed = real_home / "data" / "runs" / "r1" / "record.json"
+        self.assertEqual(landed.read_bytes(), b"payload")
+
+    def test_a_parent_that_resolves_off_its_own_chain_is_refused(self):
+        """A redirect no single component shows: the resolved parent must be the chain.
+
+        Each name below the anchor passes the link test, yet ``..`` takes the
+        resolved path out of the data home, so the rebuilt chain and the resolved
+        parent differ and nothing is created.
+        """
+        home = self.tmp / "home"
+        home.mkdir()
+        escaped = home / "data" / ".." / ".." / "escaped"
+
+        with _anchor_at(home):
+            with self.assertRaises(store.LinkedAncestorRefusal):
+                store.mkdir_refusing_links(escaped)
+
+        self.assertFalse((self.tmp / "escaped").exists())
+
+
+class TestAJunctionIsRefusedLikeASymlink(unittest.TestCase):
+    """The chain refusal sees a Windows junction, which ``os.path.islink`` does not.
+
+    The symlink plants elsewhere in this file skip on an ordinary Windows host,
+    where ``os.symlink`` needs a privilege; a junction needs none, so on the
+    platform where the plant is easiest to stage the guard still has coverage.
+    ``make_dir_link`` stages a junction there and a symlink elsewhere.
+    """
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.impostor = self.tmp / "impostor"
+        (self.impostor / "runs").mkdir(parents=True)
+        make_dir_link(self.tmp / "data", self.impostor)
+
+    def test_a_junction_above_a_directory_being_created_is_refused(self):
+        with _anchor_at(self.tmp):
+            with self.assertRaises(store.LinkedAncestorRefusal):
+                store.mkdir_refusing_links(self.tmp / "data" / "runs" / "r1")
+
+        self.assertEqual(list((self.impostor / "runs").iterdir()), [])
+
+    def test_a_junction_above_a_record_takes_no_bytes(self):
+        with _anchor_at(self.tmp):
+            with self.assertRaises(store.LinkedAncestorRefusal):
+                store.atomic_write_locked(self.tmp / "data" / "runs" / "record.json", b"payload")
+
+        self.assertEqual(list((self.impostor / "runs").iterdir()), [])
+
+    def test_the_staged_plant_is_really_a_junction_on_windows(self):
+        """Guards the guard: a plant ``islink`` already catches would prove nothing."""
+        self.assertTrue(store._is_link(self.tmp / "data"))
+        if os.name == "nt":
+            self.assertFalse((self.tmp / "data").is_symlink(), "expected a junction")
 
 
 @unittest.skipUnless(SYMLINKS_OK, "planting the attack needs symlink creation")

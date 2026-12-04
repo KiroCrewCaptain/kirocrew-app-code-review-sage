@@ -104,10 +104,6 @@ class TestCommentPayload(unittest.TestCase):
         self.assertIn("🟡", p["content"])
         self.assertIs(p["publish"], False)
 
-    def test_posting_spec_is_platform_keyed(self):
-        self.assertIn("gh api", P.posting_spec("github")["tool"])
-        self.assertIn("gh api", P.posting_spec("unknown")["tool"])  # github fallback
-
     def test_github_comment_payload_anchor(self):
         f = {"severity": "red", "file": "src/a.rs", "line": 12, "lang": "rust",
              "snippet": "x", "observation": "o", "consequence": "c", "suggestion": "s"}
@@ -141,10 +137,29 @@ class TestGithubReviewPayload(unittest.TestCase):
         # No `event` key -> PENDING (unsubmitted) review — the draft invariant.
         self.assertNotIn("event", pay)
         self.assertEqual(pay["commit_id"], "abc123sha")
-        self.assertEqual(pay["body"], "Ship summary body")
+        self.assertEqual(pay["body"], f"Ship summary body\n\n_{P.DRAFT_MARKER}_")
         self.assertEqual(len(pay["comments"]), 2)
         self.assertEqual(pay["comments"][0],
                          {"path": "src/a.rs", "line": 5, "side": "RIGHT", "body": "F1 body"})
+
+    def test_a_post_of_findings_only_still_carries_the_marker(self):
+        """The draft is this app's to confirm and to replace only by its marker.
+
+        GitHub keeps one pending review per author. A post that leaves out the ship
+        comment had an empty body, so the read-back never confirmed it and the next
+        post never deleted it, and that post then failed on the draft still pending.
+        """
+        rec = {"revision": "s", "pending_comments": [
+            {"kind": "finding", "file": "src/a.rs", "line": 5, "body": "F1 body"},
+        ]}
+        pay = P.build_github_review_payload(rec)
+        self.assertEqual(pay["body"], f"_{P.DRAFT_MARKER}_")
+        self.assertEqual(len(pay["comments"]), 1)
+        # A body the ship comment already marked is not marked twice.
+        marked = {"revision": "s", "pending_comments": [
+            {"kind": "design", "body": f"summary\n\n_{P.DRAFT_MARKER}_"},
+        ]}
+        self.assertEqual(P.build_github_review_payload(marked)["body"].count(P.DRAFT_MARKER), 1)
 
     def test_unanchored_finding_folds_into_body(self):
         rec = {"revision": "s", "pending_comments": [
@@ -196,16 +211,6 @@ class TestGithubReviewPayload(unittest.TestCase):
         self.assertIn("[redacted]", blob)
         self.assertEqual(pay["comments"][0]["path"], "src/[redacted].py")  # path redacted
         self.assertEqual(pay["commit_id"], "[redacted]")                    # commit_id redacted
-
-
-class TestFetchSpec(unittest.TestCase):
-    def test_github_uses_gh_cli(self):
-        spec = P.fetch_spec("github")
-        self.assertIn("gh api", spec)
-        self.assertIn("pulls/<number>/files", spec)
-
-    def test_unknown_platform_falls_back_to_github(self):
-        self.assertEqual(P.fetch_spec("gitlab"), P.fetch_spec("github"))
 
 
 class TestResultStore(unittest.TestCase):

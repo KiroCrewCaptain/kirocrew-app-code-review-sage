@@ -4,7 +4,9 @@
 ``git remote -v`` prints an SSH remote as ``git@host:group/repo.git``. A
 github.com remote pins its repo. A GitLab repo is refused, and the refusal says
 GitLab instead of listing Sage's GitHub hosts, which can never make it
-reviewable. The open-PR listing reads the same parser and says the same.
+reviewable. The open-PR listing reads the same parser and says the same, and
+lists a GitHub remote's pull requests through the gateway on the remote's own
+host.
 """
 
 from __future__ import annotations
@@ -18,6 +20,8 @@ from code_review_sage.sage_lib import discovery, store
 from kiro_crew.config.loader_locations import config_path
 
 from tests.fixtures import OwnerRequest
+
+from .test_discovery import answering, bind_github_cli
 
 #: A self-managed GitLab instance the operator listed in ``dashboard.gitlab_hosts``.
 _GITLAB_HOST = "code.example.dev"
@@ -85,6 +89,36 @@ class TestAddRepoFieldTakesARemote(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body["code"], "invalid_repo_url")
         self.assertIn("GitLab", body["error"])
         self.assertNotIn("expected a repo URL on one of", body["error"])
+
+    async def test_the_open_pr_listing_reads_a_remote_on_its_own_host(self):
+        # A GitHub Enterprise host the operator opted into, in this test's config.
+        cfg_path = store.data_dir() / "config.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg["github_hosts"] = ["github.com", "acme.ghe.com"]
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+        row = {"url": "https://github.com/octo-org/hello-world/pull/5", "number": 5,
+               "head_sha": "abc123", "title": "t", "author": "octo", "updated_at": "",
+               "draft": False, "labels": []}
+        for remote, host, slug in (
+            ("git@github.com:octo-org/hello-world.git", "github.com", "octo-org/hello-world"),
+            ("git@acme.ghe.com:octo-org/hello-world.git", "acme.ghe.com",
+             "acme.ghe.com/octo-org/hello-world"),
+        ):
+            with self.subTest(remote=remote):
+                cli = bind_github_cli(answering(json.dumps(row) + "\n"))
+                resp = await routes._handle_repo_prs(_FakeRequest(query={"repo": remote}))
+                self.assertEqual(resp.status, 200, resp.text)
+                body = _payload(resp)
+                self.assertEqual(body["repo"], slug)
+                self.assertEqual([pr["number"] for pr in body["prs"]], [5])
+                (call,) = cli.calls
+                self.assertEqual(call["command"], "GET repos/{owner}/{repo}/pulls")
+                self.assertEqual(
+                    call["args"][1], "repos/octo-org/hello-world/pulls?state=open&per_page=100"
+                )
+                # The host is named on every listing, github.com included.
+                args = call["args"]
+                self.assertEqual(args[args.index("--hostname") + 1], host)
 
 
 if __name__ == "__main__":  # pragma: no cover

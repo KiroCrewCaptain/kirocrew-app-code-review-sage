@@ -1,10 +1,10 @@
 """Backend-route tests: learned-pattern consolidation.
 
-``consolidate_apply`` is the one write of worker-authored merge output into
+``consolidate_apply`` is the one write of model-authored merge output into
 learned-patterns.md: that content reaches the file redacted, and output with no pattern in it
 is refused. A namespace cannot be deleted while a consolidation holds it, so a late apply
-cannot bring a deleted namespace back. The stale merge output a crashed run left behind is
-cleared off the event loop.
+cannot bring a deleted namespace back. The merge is one tool-less turn whose reply is the
+merged ruleset: both files are read off the event loop, and nothing is staged on disk.
 """
 
 import os
@@ -15,23 +15,25 @@ import unittest
 import unittest.mock
 from pathlib import Path
 
+from code_review_sage.backend import _host
 from code_review_sage.sage_lib import learning
 
 from tests.backend_routes_helpers import (
     _load_routes_module,
 )
 from tests.fixtures import OwnerRequest
+from tests.harness import make_ctx
+from tests.host_seam_fakes import FakeTurns
 from kiro_crew.testing.synthetic_credentials import github_classic
 
 
 class TestConsolidateRedactsMergedContent:
     """``consolidate_apply`` is the persistence chokepoint for merge output.
 
-    The merged markdown comes from the merge WORKER, which has shell and file
-    tools and has read the reviewed diffs. learned-patterns.md is rendered in the
-    dashboard and injected into every later review prompt, so a credential that
-    survives this write is exposed twice over. The caller hardens the read PATH;
-    only this guard covers the CONTENT.
+    The merged markdown is the merge turn's reply, model text that has read the
+    reviewed diffs. learned-patterns.md is rendered in the dashboard and injected
+    into every later review prompt, so a credential that survives this write is
+    exposed twice over. Only this guard covers the CONTENT.
     """
 
     def test_credential_in_merged_markdown_is_scrubbed_before_the_write(self, tmp_path):
@@ -52,7 +54,7 @@ class TestConsolidateRedactsMergedContent:
 class TestConsolidateRejectsPatternlessOutput:
     """Non-empty is not the same as usable.
 
-    The merge worker is an LLM, so it can reply in prose instead of the pattern
+    The merge turn is an LLM, so it can reply in prose instead of the pattern
     format. The emptiness check passes that through, and the write would then
     replace EVERY pattern with commentary and clear the candidate file in the same
     call — losing the staged learnings with nothing to show for them.
@@ -264,14 +266,21 @@ class TestConsolidationCannotResurrectADeletedNamespace(unittest.IsolatedAsyncio
         return await self.mod._handle_namespaces(_DeleteReq())
 
 
-class TestConsolidationClearsTheStaleMergeOffTheLoop(unittest.IsolatedAsyncioTestCase):
-    """The stale-merge clear before dispatch runs in a worker thread.
+class TestTheMergeTurnStaysOffTheLoopAndOffTheDisk(unittest.IsolatedAsyncioTestCase):
+    """The merge reads both files in worker threads and writes no file of its own.
 
-    `_consolidate_bg` runs on the shared gateway event loop, and every other
-    filesystem step it takes goes through `asyncio.to_thread`. An `unlink` on
-    the loop thread stalls every session for as long as the disk takes to
-    answer.
+    `_consolidate_bg` runs on the shared gateway event loop, so every filesystem step
+    it takes goes through `asyncio.to_thread`: a read on the loop thread stalls every
+    session for as long as the disk takes to answer. The merge itself is one
+    tool-less turn (`ctx.turns.run_oneshot`) whose reply IS the merged ruleset, so
+    nothing is staged on disk for a later run to mistake for its own output.
     """
+
+    _MERGED = (
+        "# Common learned patterns\n\n"
+        "### Folded rule <!-- scope:common --> <!-- impact:high -->"
+        " <!-- added:2026-01-01T00:00:00Z -->\nguidance here\n"
+    )
 
     def setUp(self):
         tmp = tempfile.mkdtemp()
@@ -280,34 +289,58 @@ class TestConsolidationClearsTheStaleMergeOffTheLoop(unittest.IsolatedAsyncioTes
         env.start()
         self.addCleanup(env.stop)
         self.mod = _load_routes_module()
+        self.turns = FakeTurns(oneshot_answer=lambda _prompt: self._MERGED)
+        _host.bind(make_ctx(Path(tmp), turns=self.turns))
+        learning.stage_learning(
+            {"title": "Folded rule", "scope": "common", "impact": "high", "guidance": "g"},
+            "fix_introduce",
+        )
 
-    async def test_the_pre_dispatch_clear_runs_off_the_event_loop(self):
+    async def test_both_files_are_read_off_the_event_loop(self):
         mod = self.mod
-        stale = Path(mod.learning._namespace_dir("default", None)) / "learned-patterns.merge.md"
-        stale.parent.mkdir(parents=True, exist_ok=True)
-        stale.write_text("### Stale merge from a crashed run\nold\n", encoding="utf-8")
-
         loop_thread = threading.get_ident()
-        real_unlink = Path.unlink
+        real_read = mod.store.read_text_nolink
         threads: list[int] = []
 
-        def recording_unlink(path, *args, **kwargs):
-            if Path(path) == stale:
+        def recording_read(path, *args, **kwargs):
+            if Path(path).name.startswith("learned-patterns"):
                 threads.append(threading.get_ident())
-            return real_unlink(path, *args, **kwargs)
+            return real_read(path, *args, **kwargs)
 
-        # Stop the worker right after the pre-dispatch clear: dispatch is not
-        # what this test is about, and the `finally` clear is already offloaded.
-        with (
-            unittest.mock.patch.object(Path, "unlink", autospec=True, side_effect=recording_unlink),
-            unittest.mock.patch.object(
-                mod.review_pool, "get_pool", side_effect=RuntimeError("stop after the clear")
-            ),
-        ):
+        with unittest.mock.patch.object(mod.store, "read_text_nolink", recording_read):
             await mod._consolidate_bg("default")
 
-        self.assertFalse(stale.exists(), "the stale merge must still be cleared")
-        self.assertTrue(threads, "the stale merge path was never unlinked")
-        self.assertNotIn(
-            loop_thread, threads, "the stale merge was unlinked on the event-loop thread"
+        self.assertTrue(threads, "the merge never read the ruleset or the candidates")
+        self.assertNotIn(loop_thread, threads, "a learning file was read on the event-loop thread")
+
+    async def test_no_merge_file_is_written_and_no_pool_task_runs(self):
+        mod = self.mod
+        ns_dir = Path(mod.learning._namespace_dir("default", None))
+        before = {p.name for p in ns_dir.iterdir()}
+
+        await mod._consolidate_bg("default")
+
+        self.assertEqual(len(self.turns.oneshots), 1)
+        self.assertEqual(self.turns.oneshots[0]["label"], "consolidate")
+        # A merge is not a review: no pooled task, no work dir, no tools.
+        self.assertEqual(self.turns.runs, [])
+        self.assertEqual(self.turns.pools, [])
+        after = {p.name for p in ns_dir.iterdir()}
+        self.assertNotIn("learned-patterns.merge.md", after)
+        self.assertFalse(
+            {n for n in after - before if "merge" in n},
+            "the merge left a scratch file in the namespace directory",
         )
+
+    async def test_a_credential_in_the_reply_never_reaches_the_ruleset(self):
+        """End to end: the merge's reply is model text that read the reviewed diffs."""
+        secret = github_classic(seed=302)
+        self.turns.oneshot_answer = lambda _prompt: (
+            "### Never hardcode a credential <!-- scope:common --> <!-- impact:high -->"
+            f" <!-- added:2026-01-01T00:00:00Z -->\nThe diff hardcoded {secret}.\n"
+        )
+        await self.mod._consolidate_bg("default")
+        self.assertIsNone(self.mod._CONSOLIDATE_STATE["default"]["error"])
+        written = learning.common_file().read_text(encoding="utf-8")
+        self.assertIn("Never hardcode a credential", written)
+        self.assertNotIn(secret, written)

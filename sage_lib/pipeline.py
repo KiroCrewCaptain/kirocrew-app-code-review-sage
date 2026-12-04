@@ -113,16 +113,11 @@ def list_open_prs(owner: str, repo: str, *, host: str = "github.com",
     ``[]``, never a missing key, so a caller can narrow on it without a
     presence check.
 
-    The ``gh`` binary is resolved through ``discovery.gh_bin()`` — the same
-    validated resolution the dashboard's PR panel uses — rather than trusting a
-    bare ``gh`` off ``PATH``."""
+    The call runs through the gateway (``discovery._run_gh``, ``ctx.github_cli``),
+    never a ``gh`` off ``PATH``."""
     path = f"repos/{owner}/{repo}/pulls?state=open&per_page=100"
-    try:
-        gh = discovery.gh_bin()
-    except discovery.GhError as e:
-        raise RuntimeError(str(e)) from e
     argv = [
-        gh, "api", path, "--paginate",
+        "api", path, "--paginate",
         # `.labels` rides along in the list payload, so pulling the names here is
         # free. `// []` keeps the projection total: a PR with no labels must emit
         # an empty list rather than `null`, or the JSONL row below would carry a
@@ -140,9 +135,11 @@ def list_open_prs(owner: str, repo: str, *, host: str = "github.com",
     if h:
         argv += ["--hostname", h]
     try:
-        # Shared spawn chokepoint: trusted binary, minimal env (no gateway
-        # secrets), SEL audit on success/failure/timeout.
+        # The gateway runs it: trusted binary, minimal env, the person's login that
+        # never reaches this app, SEL audit on success/failure/timeout.
         proc = discovery._run_gh(argv, timeout=timeout)
+    except discovery.GhError as e:
+        raise RuntimeError(str(e)) from e
     except FileNotFoundError as e:
         raise RuntimeError("the `gh` CLI is not installed on this host") from e
     except subprocess.TimeoutExpired as e:
@@ -241,63 +238,6 @@ def prepare_target(link: str, raw_payload: dict | str, config: dict | None = Non
 # ---------------------------------------------------------------------------
 # Draft-only comment posting — platform-keyed (hard rule: publish is ALWAYS False)
 # ---------------------------------------------------------------------------
-
-# Posting tool + anchoring hint, surfaced into the deep-review prompt. GitHub is
-# the only platform: findings post to a PENDING (draft) review via the `gh` CLI.
-POSTING_SPECS = {
-    "github": {
-        "tool": "one `gh api --method POST repos/<owner>/<repo>/pulls/<n>/reviews` "
-                "call with NO `event` key (creates a PENDING, unsubmitted review)",
-        "anchor": "a comments[] entry {path, line, side:'RIGHT'} against commit_id=<head SHA>",
-        "top_anchor": "the review `body` field (a general summary on the pending review)",
-    },
-}
-
-
-def posting_spec(platform: str) -> dict:
-    """Posting tool + anchoring hint for a platform (GitHub is the only platform)."""
-    return POSTING_SPECS.get(platform, POSTING_SPECS["github"])
-
-
-# FETCH instruction surfaced into the gate/deep prompts so the worker retrieves
-# the change BEFORE normalizing. GitHub uses the ``gh`` CLI (the repo may be
-# private, so ``gh`` must be authenticated on the host). Symmetric with
-# ``posting_spec`` — a new platform adds an entry, not a prompt rewrite.
-FETCH_SPECS = {
-    "github": (
-        "use the `gh` CLI to fetch the PR (the repo may be PRIVATE, so `gh` must "
-        "be authenticated on this host). Parse <owner>/<repo>/<number> from the "
-        "URL, then run `gh api repos/<owner>/<repo>/pulls/<number>` (PR metadata "
-        "including head.sha) and `gh api repos/<owner>/<repo>/pulls/<number>/files "
-        "--paginate` (per-file `patch` diffs). Merge them into ONE JSON object of "
-        'the form {...pull, "files":[{filename, patch}], "comments":[...]} and pass '
-        "THAT object as the payload"
-    ),
-}
-
-
-def fetch_spec(platform: str, host: str = "github.com") -> str:
-    """FETCH instruction for a platform (GitHub is the only platform).
-
-    For a GitHub Enterprise host the instruction routes every ``gh api`` call to
-    that instance's API via ``--hostname`` — the host has already passed the
-    adapters' parsed-hostname allowlist, so it is safe to interpolate."""
-    spec = FETCH_SPECS.get(platform, FETCH_SPECS["github"])
-    h = adapters.canonical_host(host)
-    if h:
-        # ALWAYS name the host — including github.com — so the worker's gh
-        # calls can never drift to the CLI's configured default instance.
-        spec += (
-            f". The PR lives on the GitHub host `{h}`: add "
-            f"`--hostname {h}` to EVERY `gh api` call"
-        )
-        if h != "github.com":
-            spec += (
-                f" (`gh` must be authenticated for that host: "
-                f"`gh auth login --hostname {h}`)"
-            )
-    return spec
-
 
 def _comment_body(finding: dict) -> str:
     """Build the platform-neutral comment body (redacted). Shared across platforms.
@@ -398,8 +338,8 @@ FINDING_KEY_RE = re.compile(r"^finding:(\d{1,6})$")
 
 def build_pending_comments(record: dict) -> list[dict]:
     """Build the full set of DRAFT comments for a reviewed change, with every body
-    Python-redacted HERE (the deterministic chokepoint). The poster worker posts
-    each ``body`` VERBATIM — it only resolves the (non-sensitive) anchor. Entries:
+    Python-redacted HERE (the deterministic chokepoint). The poster sends each
+    ``body`` VERBATIM; the payload builder only adds the (non-sensitive) anchor. Entries:
       - finding: ``{"kind": "finding", "file", "line", "body"}``  (line-anchored,
         one per surviving 🔴/🟡 finding; nice-to-haves are already dropped upstream)
       - design:  ``{"kind": "design", "body"}``                   (top-level)
@@ -428,8 +368,8 @@ def build_pending_comments(record: dict) -> list[dict]:
 def review_payload_units(payload: dict) -> int:
     """How many deliverable units a GitHub review payload actually contains.
 
-    The poster is instructed to write ``posted_comments = len(comments) + 1 when
-    body is non-empty``, so delivery evidence is counted in PAYLOAD UNITS. The
+    A confirmed delivery records ``posted_comments = len(comments) + 1 when body is
+    non-empty``, so delivery evidence is counted in PAYLOAD UNITS. The
     number of FINDINGS is a different quantity and must not be compared against
     it: a finding with no usable ``{path, line}`` anchor is folded into the review
     body rather than becoming its own inline comment (see
@@ -468,7 +408,7 @@ def build_github_review_payload(record: dict) -> dict:
         kind = e.get("kind")
         # Defense-in-depth: bodies are already redacted at the deterministic
         # chokepoint (build_pending_comments -> _comment_body / build_ship_comment,
-        # each of which runs _redact = redact_exfiltration_urls + redact_credentials).
+        # each of which runs _redact, the gateway's outbound credential and URL pass).
         # Re-run _redact here — it is idempotent — so this external-egress point is
         # self-evidently safe even if a caller passes unredacted pending_comments.
         text = _redact(e.get("body", "") or "")
@@ -486,7 +426,14 @@ def build_github_review_payload(record: dict) -> dict:
             comments.append({"path": path, "line": line, "side": "RIGHT", "body": text})
         elif text:
             body_parts.append(text)          # unanchored finding -> folded into the body
-    payload: dict = {"body": "\n\n".join(p for p in body_parts if p), "comments": comments}
+    body = "\n\n".join(p for p in body_parts if p)
+    if DRAFT_MARKER not in body:
+        # Every draft carries this app's marker. GitHub keeps one pending review per
+        # author, so a draft without it (a post of findings only, no ship comment)
+        # could neither be confirmed by the read-back nor replaced by the next post,
+        # which would then fail on the draft already pending.
+        body = f"{body}\n\n_{DRAFT_MARKER}_" if body else f"_{DRAFT_MARKER}_"
+    payload: dict = {"body": body, "comments": comments}
     if not commit_id:
         # Refuse rather than post unanchored. GitHub defaults a review with no
         # `commit_id` to the pull request's CURRENT head, which silently breaks the

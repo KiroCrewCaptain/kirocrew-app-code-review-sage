@@ -465,6 +465,23 @@ describe('why a review failed', () => {
     }
   })
 
+  it('explains an engine the gateway refused, naming the engine reviews run on', () => {
+    // The two refusals `sage_lib/review_pool.py` words, verbatim.
+    const kiro = failureReason(failed(
+      'Code Review Sage cannot review on Kiro CLI: Kiro CLI reads files without asking, '
+      + 'so a review there cannot be held to its own folder while nobody watches. A review '
+      + "runs on KAS, Kiro Crew's default engine: set the agent backend (agent.acp_backend) "
+      + 'to kas, or remove the setting, and start the review again.'))
+    expect(kiro?.text).toMatch(/cannot review on Kiro CLI/)
+    expect(kiro?.text).toMatch(/agent\.acp_backend/)
+    const other = failureReason(failed(
+      'Code Review Sage cannot review on this engine yet. A review runs on KAS, Kiro '
+      + "Crew's default engine: set the agent backend (agent.acp_backend) to kas, or "
+      + 'remove the setting, and start the review again.'))
+    expect(other?.text).toMatch(/cannot review on this engine yet/)
+    expect(other?.text).not.toMatch(/Kiro CLI reads files/)
+  })
+
   it('explains a host with no kiro-cli, naming what to install', () => {
     const reason = failureReason(failed(
       'the reviewer cannot run: no kiro-cli executable was found on this host '

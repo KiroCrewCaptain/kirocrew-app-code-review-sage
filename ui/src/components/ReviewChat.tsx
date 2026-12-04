@@ -173,6 +173,9 @@ export default function ReviewChat(
         memoryMode: 'persistent',
         title: alreadyOpen ? undefined : prep.title,
         folderId: alreadyOpen ? undefined : (prep.folder_id || undefined),
+        // The review turn the gateway kept: the NEW chat starts from it, once. A
+        // chat that already exists is answered no resume and only reopened.
+        resume: prep.resume || undefined,
       })
     },
     onSuccess: (slotKey: string) => {

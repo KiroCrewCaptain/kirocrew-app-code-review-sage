@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Tests for the "awaiting my review" queue: ``discovery.list_review_requested``
-and the ``/review-queue`` route."""
+and the ``/review-queue`` route.
+
+The search runs through the gateway (``ctx.github_cli``), driven here by a bound
+:class:`tests.host_seam_fakes.FakeGithubCli` that holds the argv to the manifest's
+declared ``search prs --review-requested=@me`` command."""
 
 from __future__ import annotations
 
@@ -11,7 +15,8 @@ from unittest.mock import patch
 from code_review_sage.sage_lib import discovery
 
 from .test_backend_routes import _load_routes_module
-from .test_user_repos import _FAKE_GH, _cp, _FakeRequest, _Home
+from .test_discovery import answering, bind_github_cli
+from .test_user_repos import _FakeRequest, _Home
 
 
 def _hit(n: int, repo: str = "acme/widgets", **over) -> dict:
@@ -31,33 +36,24 @@ def _hit(n: int, repo: str = "acme/widgets", **over) -> dict:
 
 class TestListReviewRequested(_Home):
     def _run(self, stdout: str = "", returncode: int = 0, stderr: str = ""):
-        captured: dict = {}
-
-        def fake_run(argv, **kw):
-            captured["argv"] = argv
-            captured["kw"] = kw
-            return _cp(stdout=stdout, returncode=returncode, stderr=stderr)
-
-        with (
-            patch.object(discovery, "gh_bin", return_value=_FAKE_GH),
-            patch.object(discovery.subprocess, "run", side_effect=fake_run),
-        ):
-            result = discovery.list_review_requested()
-        return result, captured
+        cli = bind_github_cli(answering(stdout, returncode=returncode, stderr=stderr))
+        result = discovery.list_review_requested()
+        return result, cli.calls[0]
 
     def test_argv_is_a_fixed_list(self):
-        _, cap = self._run(stdout="[]")
-        argv = cap["argv"]
-        self.assertEqual(argv[:3], [_FAKE_GH, "search", "prs"])
-        self.assertIn("--review-requested=@me", argv)
-        self.assertIn("--state=open", argv)
+        _, call = self._run(stdout="[]")
         self.assertEqual(
-            argv[argv.index("--json") + 1],
-            "number,title,url,repository,author,updatedAt,isDraft,labels",
+            call["args"],
+            [
+                "search", "prs", "--review-requested=@me", "--state=open", "--sort=updated",
+                "--json", "number,title,url,repository,author,updatedAt,isDraft,labels",
+                # One past the cap, so truncation is observed rather than guessed.
+                "--limit", "101",
+            ],
         )
-        # One past the cap, so truncation is observed rather than guessed.
-        self.assertEqual(argv[argv.index("--limit") + 1], "101")
-        self.assertFalse(cap["kw"].get("shell"))
+        self.assertEqual(call["command"], "search prs --review-requested=@me")
+        # The search names no host: the gateway runs it on github.com.
+        self.assertEqual(call["pin_host"], "")
 
     def test_rows_take_the_repo_pr_list_shape(self):
         # No head SHA in search results, so nothing may read as reviewed.
@@ -111,15 +107,38 @@ class TestListReviewRequested(_Home):
         self.assertTrue(all(len(lb) <= discovery._QUEUE_MAX_TEXT for lb in row["labels"]))
 
     def test_a_gh_that_cannot_start_is_gh_error_not_a_crash(self):
-        with (
-            patch.object(discovery, "gh_bin", return_value=_FAKE_GH),
-            patch.object(
-                discovery.subprocess, "run", side_effect=PermissionError("not executable")
-            ),
-        ):
-            with self.assertRaises(discovery.GhError) as ctx:
-                discovery.list_review_requested()
+        bind_github_cli(answering(error="not_started"))
+        with self.assertRaises(discovery.GhError) as ctx:
+            discovery.list_review_requested()
         self.assertNotIsInstance(ctx.exception, discovery.GhSetupError)
+
+    def test_a_seam_that_raises_an_os_error_is_gh_error_not_a_crash(self):
+        def _raise(_args, _input):
+            raise PermissionError("not executable")
+
+        bind_github_cli(_raise)
+        with self.assertRaises(discovery.GhError) as ctx:
+            discovery.list_review_requested()
+        self.assertNotIsInstance(ctx.exception, discovery.GhSetupError)
+        self.assertIn("could not start", str(ctx.exception))
+
+    def test_no_gh_on_the_gateway_host_is_setup_error(self):
+        bind_github_cli(answering(error="gh_unavailable"))
+        with self.assertRaises(discovery.GhSetupError) as ctx:
+            discovery.list_review_requested()
+        self.assertIn("not installed", str(ctx.exception))
+
+    def test_a_timeout_is_gh_error(self):
+        bind_github_cli(answering(error="timeout"))
+        with self.assertRaises(discovery.GhError) as ctx:
+            discovery.list_review_requested()
+        self.assertNotIsInstance(ctx.exception, discovery.GhSetupError)
+        self.assertIn("timed out", str(ctx.exception))
+
+    def test_an_unapproved_command_is_setup_error(self):
+        bind_github_cli(answering(refused="command_not_approved"))
+        with self.assertRaises(discovery.GhSetupError):
+            discovery.list_review_requested()
 
     def test_unauthenticated_is_setup_error(self):
         with self.assertRaises(discovery.GhSetupError):

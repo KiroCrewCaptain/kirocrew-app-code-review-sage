@@ -9,7 +9,10 @@ with the shared ``owner_only`` 403, before it reads a body or touches a seam.
 The requests run through a real aiohttp app whose middleware stamps the identity
 the dashboard auth middleware would, and the gate itself is never patched. Each
 request carries a body the handler refuses early, so the owner rows prove the
-gate admits the owner without the handler doing real work.
+gate admits the owner without the handler doing real work. The bound context
+carries every seam a route could reach (the turn pool, the gateway-run ``gh``, the
+follow-up chat's preparation, the model list), each a recording stand-in, so a
+refused request is shown to have reached none of them.
 """
 
 from __future__ import annotations
@@ -24,6 +27,7 @@ import pytest
 from aiohttp import web
 
 from tests.backend_routes_helpers import _load_routes_module as _load_copy
+from tests.host_seam_fakes import FakeChatLaunch, FakeGithubCli, FakeTurns
 from aiohttp.test_utils import TestClient, TestServer
 
 _APP_ROOT = Path(__file__).resolve().parent.parent
@@ -64,7 +68,42 @@ _SEAMS = [
     ("create_namespace", "learning"),
     ("add_repo", "discovery"),
     ("remove_repo", "discovery"),
+    ("_prepare_followup", None),
+    ("push_notification", "gateway_api"),
 ]
+
+
+class _Seams:
+    """The context seams a route reaches past its gate, each one recording."""
+
+    def __init__(self) -> None:
+        self.turns = FakeTurns()
+        self.github_cli = FakeGithubCli()
+        self.chat_launch = FakeChatLaunch()
+        self.model_requests: list[Any] = []
+
+    async def model_list(self, request: Any) -> web.Response:
+        # The dashboard's own list is the gateway's to answer, never a harness this
+        # test would start: a signed-out harness's coded 503.
+        self.model_requests.append(request)
+        return web.json_response({"code": "harness_signed_out"}, status=503)
+
+    def bind_onto(self, ctx: Any) -> None:
+        ctx.turns = self.turns
+        ctx.github_cli = self.github_cli
+        ctx.chat_launch = self.chat_launch
+        ctx.model_list = self.model_list
+
+    def reached(self) -> list[str]:
+        return [
+            name
+            for name, hit in (
+                ("ctx.turns", self.turns.runs or self.turns.oneshots or self.turns.pools),
+                ("ctx.github_cli", self.github_cli.calls),
+                ("ctx.chat_launch", self.chat_launch.calls),
+            )
+            if hit
+        ]
 
 
 def _load_routes() -> Any:
@@ -79,10 +118,16 @@ async def _identity(request: web.Request, handler):
 
 
 async def _call(
-    method: str, path: str, handler: str, body: dict, headers: dict[str, str]
+    method: str, path: str, handler: str, body: dict, headers: dict[str, str], ctx: Any
 ) -> tuple[int, dict, list[str]]:
-    """Send one request through the real handler; return status, JSON, seams hit."""
+    """Send one request through the real handler; return status, JSON, seams hit.
+
+    *ctx* is the bound context (the conftest's ``bound_ctx``); every seam a route
+    could reach past its gate is bound onto it first, and counts as hit when used.
+    """
     routes = _load_routes()
+    seams = _Seams()
+    seams.bind_onto(ctx)
     calls: list[str] = []
     patches: list[Any] = []
     for name, owner in _SEAMS:
@@ -114,7 +159,7 @@ async def _call(
                 payload = await resp.json()
             except Exception:
                 payload = {}
-            return resp.status, payload, calls
+            return resp.status, payload, calls + seams.reached()
         finally:
             await client.close()
     finally:
@@ -124,10 +169,10 @@ async def _call(
 
 @pytest.mark.parametrize(("method", "path", "handler", "body"), _MUTATING, ids=_IDS)
 @pytest.mark.asyncio
-async def test_non_owner_dashboard_subject_refused(method, path, handler, body):
+async def test_non_owner_dashboard_subject_refused(method, path, handler, body, bound_ctx):
     """An allowlisted non-owner (``app == ""``, ``user != owner``) is refused."""
     status, payload, calls = await _call(
-        method, path, handler, body, {"X-Test-User": "allowlisted-slack-user"}
+        method, path, handler, body, {"X-Test-User": "allowlisted-slack-user"}, bound_ctx
     )
     assert status == 403, payload
     assert payload.get("code") == "owner_only"
@@ -136,10 +181,10 @@ async def test_non_owner_dashboard_subject_refused(method, path, handler, body):
 
 @pytest.mark.parametrize(("method", "path", "handler", "body"), _MUTATING, ids=_IDS)
 @pytest.mark.asyncio
-async def test_own_app_token_refused(method, path, handler, body):
+async def test_own_app_token_refused(method, path, handler, body, bound_ctx):
     """This app's own token is refused: no product caller uses one here."""
     status, payload, calls = await _call(
-        method, path, handler, body, {"X-Test-App": "code-review-sage"}
+        method, path, handler, body, {"X-Test-App": "code-review-sage"}, bound_ctx
     )
     assert status == 403, payload
     assert payload.get("code") == "owner_only"
@@ -148,9 +193,9 @@ async def test_own_app_token_refused(method, path, handler, body):
 
 @pytest.mark.parametrize(("method", "path", "handler", "body"), _MUTATING, ids=_IDS)
 @pytest.mark.asyncio
-async def test_owner_passes_gate(method, path, handler, body):
+async def test_owner_passes_gate(method, path, handler, body, bound_ctx):
     """The owner reaches the handler's own validation, not the gate's 403."""
-    status, payload, _calls = await _call(method, path, handler, body, {})
+    status, payload, _calls = await _call(method, path, handler, body, {}, bound_ctx)
     assert status != 403, payload
     assert payload.get("code") != "owner_only"
 
@@ -164,10 +209,25 @@ async def test_owner_passes_gate(method, path, handler, body):
     ],
 )
 @pytest.mark.asyncio
-async def test_non_owner_get_routes_unchanged(path, handler):
+async def test_non_owner_get_routes_unchanged(path, handler, bound_ctx):
     """Reads stay open as before: the gate sits after each GET branch."""
     status, payload, calls = await _call(
-        "GET", path, handler, {}, {"X-Test-User": "allowlisted-slack-user"}
+        "GET", path, handler, {}, {"X-Test-User": "allowlisted-slack-user"}, bound_ctx
     )
     assert status == 200, payload
     assert calls == []
+
+
+def test_every_mutating_route_is_in_the_table() -> None:
+    """A route added to the registration table is gated here, or this fails."""
+    routes = _load_routes()
+    registered = {
+        (method, path.replace("{run_id}", _UNKNOWN_RUN))
+        for method, path, _name in routes.ROUTE_TABLE
+        if method != "GET"
+    }
+    assert registered == {(method, path) for method, path, _h, _b in _MUTATING}
+    names = {(method, path): name for method, path, name in routes.ROUTE_TABLE}
+    for method, path, handler, _body in _MUTATING:
+        key = (method, path.replace(_UNKNOWN_RUN, "{run_id}"))
+        assert names[key] == handler, key

@@ -73,11 +73,11 @@ class TestGateTaskPromptCarriesDesignLenses(unittest.TestCase):
     the same lenses as the skill, so the worker actually performs the deep gate."""
 
     def setUp(self):
-        # Per TEST, not setUpClass: a class-level setup runs before the rootdir
-        # conftest pins KIROCREW_HOME for the test, and build_review_task reads the
-        # app config through config_dir(), which then created the operator's real
-        # ~/.kiro/crew (third side-effect audit). The prompt is a pure function of
-        # the link, so rebuilding it three times costs nothing.
+        # Per TEST, not setUpClass: a class-level setup runs before the conftest
+        # pins KIROCREW_HOME and binds the test's context, so anything the prompt
+        # builder ever read from the data home would come from the operator's real
+        # ~/.kiro/crew. The prompt is a pure function of the link, so rebuilding it
+        # three times costs nothing.
         self.prompt = build_review_task("https://github.com/o/r/pull/1")
 
     def test_prompt_instructs_deep_thinking(self):

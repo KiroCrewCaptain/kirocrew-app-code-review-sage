@@ -404,6 +404,21 @@ class TestCandidateLockRefusesPlantedLockFile(unittest.TestCase):
         out = L.stage_learning(_pattern("ordinary"), "fix_introduce", self.root)
         self.assertTrue(out.get("ok"), out)
 
+    def test_the_lock_helpers_are_the_backend_sdks(self):
+        from kiro_crew.apps import backend_sdk
+
+        open_creating, file_lock = L._lock_helpers()
+        self.assertIs(open_creating, backend_sdk.open_create_or_existing)
+        self.assertIs(file_lock, backend_sdk.file_lock)
+
+    def test_without_the_gateways_lock_helpers_staging_refuses_and_writes_nothing(self):
+        """No lock means no staging, never an unlocked read-modify-write."""
+        for helper in ("_open_create_or_existing", "_file_lock"):
+            with self.subTest(helper=helper), mock.patch.object(L, helper, None):
+                with self.assertRaises(OSError):
+                    L.stage_learning(_pattern("x"), "fix_introduce", self.root)
+                self.assertFalse(L.candidate_file(self.root).exists())
+
 
 class TestConsolidationSnapshot(unittest.TestCase):
     """The pre-merge ruleset survives an apply that silently drops rules."""

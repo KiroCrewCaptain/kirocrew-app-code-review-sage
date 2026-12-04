@@ -104,6 +104,44 @@ def _decode_worker_envelope(response: str, change_id: str, capability: str) -> d
     return fallback
 
 
+#: The fields a staged learning may carry, each a short string.
+_LEARNING_FIELDS = ("title", "guidance", "scope", "impact")
+_LEARNING_MAX_CHARS = 4000
+
+
+def bound_learning(response: object, change_id: str, capability: str) -> dict | None:
+    """The ``learning`` a dispatch-bound envelope carries beside its record, or None.
+
+    Only the envelope bound to *capability* and *change_id* counts, as for the record
+    itself. The learning keeps just its known string fields, each bounded; the
+    learning store judges its content (``learning.stage_learning``).
+    """
+    if not isinstance(response, str):
+        return None
+    try:
+        envelope = _decode_worker_envelope(response, change_id, capability)
+    except (UnicodeEncodeError, RecursionError):
+        return None
+    if not isinstance(envelope, dict) or envelope.get("change_id") != change_id:
+        return None
+    received = envelope.get("capability")
+    if not isinstance(received, str) or not received.isascii():
+        return None
+    if not hmac.compare_digest(received.encode("ascii"), capability.encode("ascii")):
+        return None
+    raw = envelope.get("learning")
+    if not isinstance(raw, dict):
+        return None
+    out = {
+        key: raw[key][:_LEARNING_MAX_CHARS]
+        for key in _LEARNING_FIELDS
+        if isinstance(raw.get(key), str) and raw[key].strip()
+    }
+    if not out.get("title") or not out.get("guidance"):
+        return None
+    return out
+
+
 def _persist_worker_response(
     response: object,
     *,

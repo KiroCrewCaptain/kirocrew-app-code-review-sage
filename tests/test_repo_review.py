@@ -1,25 +1,20 @@
 """Tests for the repo-review feature: repo-URL parsing, open-PR enumeration
-(gh CLI, mocked), and the durable reviewed-index dedup store."""
+(through the gateway-run ``gh``, stood in), and the durable reviewed-index dedup
+store."""
 import json
-import os
 import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest import mock
 
-import pytest
+from code_review_sage.backend import _host
 from code_review_sage.sage_lib import adapters, pipeline, results, review_driver, store
+from tests.harness import make_ctx
+from tests.host_seam_fakes import FakeGithubCli, GhResult
 
 from kiro_crew import platform_compat
-
-_needs_gh = pytest.mark.skipif(shutil.which("gh") is None, reason="gh CLI not installed")
-
-#: A fake resolved ``gh`` that is ABSOLUTE on this host. ``github_runner.run_gh``
-#: refuses any argv[0] failing ``os.path.isabs``, which from Python 3.13 rejects a
-#: bare ``/resolved-gh/gh`` on Windows (no drive). See test_discovery._FAKE_GH.
-_FAKE_GH = os.path.abspath(os.path.join(os.sep, "resolved-gh", "gh"))
 
 
 class TestParseRepoUrl(unittest.TestCase):
@@ -77,21 +72,18 @@ class TestParseRepoUrl(unittest.TestCase):
                 adapters.parse_repo_ref(url, config=cfg)
 
 
-@_needs_gh
 class TestListOpenPrs(unittest.TestCase):
-    def setUp(self):
-        patcher = patch.object(pipeline.discovery, "gh_bin", return_value=_FAKE_GH)
-        self._mock_gh_bin = patcher.start()
-        self.addCleanup(patcher.stop)
+    """The open-PR list is ONE ``gh api`` read, run by the gateway
+    (``ctx.github_cli``) as the declared command, never a ``gh`` off ``PATH``."""
 
-    def _cp(self, returncode=0, stdout="", stderr=""):
-        """BYTES streams: ``run_gh`` decodes them itself, strictly as UTF-8."""
-        return subprocess.CompletedProcess(
-            args=["gh"],
-            returncode=returncode,
-            stdout=stdout.encode("utf-8") if isinstance(stdout, str) else stdout,
-            stderr=stderr.encode("utf-8") if isinstance(stderr, str) else stderr,
-        )
+    def setUp(self):
+        self.home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.home, True)
+
+    def _bind(self, answer=None):
+        cli = FakeGithubCli(answer or (lambda _args, _input: ""))
+        _host.bind(make_ctx(Path(self.home), github_cli=cli))
+        return cli
 
     def test_parses_jsonl(self):
         jsonl = "\n".join([
@@ -102,8 +94,8 @@ class TestListOpenPrs(unittest.TestCase):
                         "head_sha": "def", "title": "two"}),
             "",  # trailing blank line tolerated
         ])
-        with patch.object(pipeline.subprocess, "run", return_value=self._cp(stdout=jsonl)):
-            prs = pipeline.list_open_prs("o", "r")
+        self._bind(lambda _args, _input: jsonl)
+        prs = pipeline.list_open_prs("o", "r")
         self.assertEqual(len(prs), 2)
         self.assertEqual(prs[0], {"url": "https://github.com/o/r/pull/1", "number": 1,
                                   "head_sha": "abc", "title": "one", "author": "ann",
@@ -127,30 +119,22 @@ class TestListOpenPrs(unittest.TestCase):
             "updated_at": "2026-07-01T00:00:00Z", "draft": False,
             "labels": ["readiness: checking", "fork", "area: apps"],
         })
-        with patch.object(pipeline.subprocess, "run", return_value=self._cp(stdout=jsonl)):
-            prs = pipeline.list_open_prs("o", "r")
+        self._bind(lambda _args, _input: jsonl)
+        prs = pipeline.list_open_prs("o", "r")
         self.assertEqual(prs[0]["labels"], ["readiness: checking", "fork", "area: apps"])
 
     def test_label_projection_is_requested_in_the_same_call(self):
         """No extra request and no repo-labels endpoint: `.labels` must be asked
         for inside the ONE `gh api` argv that lists the PRs, or the filter would
         cost a call per repo (or per PR) to populate."""
-        captured = {}
-
-        def fake_run(argv, **kw):
-            captured["argv"] = argv
-            return self._cp(stdout="")
-
-        with patch.object(pipeline.subprocess, "run", side_effect=fake_run):
-            pipeline.list_open_prs("o", "r")
-        argv = captured["argv"]
+        cli = self._bind()
+        pipeline.list_open_prs("o", "r")
+        [call] = cli.calls
+        argv = call["args"]
         jq = argv[argv.index("--jq") + 1]
         self.assertIn("labels", jq)
-        # One invocation, and the PR list path is the only path requested — a
-        # second `gh` call would not show up in this argv at all, so the argv is
-        # asserted to still be the pulls list.
         self.assertEqual(len([a for a in argv if a.startswith("repos/")]), 1)
-        self.assertTrue(argv[2].startswith("repos/o/r/pulls?state=open"))
+        self.assertTrue(argv[1].startswith("repos/o/r/pulls?state=open"))
 
     def test_a_non_list_labels_value_narrows_to_empty_not_to_a_truthy_value(self):
         """Fail toward showing the PR. A malformed `labels` must not become a
@@ -163,97 +147,80 @@ class TestListOpenPrs(unittest.TestCase):
             json.dumps({"url": "u3", "number": 3, "labels": None}),           # null
             json.dumps({"url": "u4", "number": 4, "labels": ["ok", "", 5, None]}),
         ]
-        with patch.object(pipeline.subprocess, "run",
-                          return_value=self._cp(stdout="\n".join(rows))):
-            prs = pipeline.list_open_prs("o", "r")
+        self._bind(lambda _args, _input: "\n".join(rows))
+        prs = pipeline.list_open_prs("o", "r")
         self.assertEqual([p["labels"] for p in prs[:3]], [[], [], []])
         # Non-strings and empty strings are dropped; a usable name survives.
         self.assertEqual(prs[3]["labels"], ["ok"])
 
-    def test_spawn_carries_the_minimal_env(self):
-        """The bare-subprocess regression class this suite exists to keep out:
-        the spawn must hand the child the shared runner's minimal gh env, never
-        the gateway's full environment (AWS/Slack/SSH secrets included)."""
-        captured = {}
-
-        def fake_run(argv, **kw):
-            captured["kw"] = kw
-            return self._cp(stdout="")
-
-        with unittest.mock.patch.dict(os.environ, {"AWS_SECRET_ACCESS_KEY": "aws-secret",
-                                                   "GH_TOKEN": "gho_token"}), \
-                patch.object(pipeline.discovery, "gh_bin", return_value=_FAKE_GH), \
-                patch.object(pipeline.subprocess, "run", side_effect=fake_run):
+    def test_the_list_is_the_declared_command_run_by_the_gateway(self):
+        """The bare-subprocess regression class this suite exists to keep out: the
+        app never spawns ``gh`` itself (the gateway runs it, with its own binary,
+        environment and the person's login), and the argv it hands over is the
+        declared command, with github.com pinned EXPLICITLY too: omitting
+        --hostname would let the gh CLI's configured default host decide."""
+        cli = self._bind()
+        # The stand-in holds the argv to the gateway's own catalog; load it before
+        # spawning is forbidden, so only the call under test is measured.
+        from kiro_crew.apps import github_cli_commands  # noqa: F401
+        with mock.patch.object(subprocess, "Popen",
+                               side_effect=AssertionError("the app spawned a process")):
             pipeline.list_open_prs("o", "r")
-        env = captured["kw"].get("env")
-        # A missing env= means the child inherits the FULL parent environment.
-        self.assertIsInstance(env, dict)
-        assert env is not None  # narrow for the type checker
-        self.assertNotIn("AWS_SECRET_ACCESS_KEY", env)
-        self.assertEqual(env.get("GH_TOKEN"), "gho_token")
-
-    def test_uses_list_argv_no_shell(self):
-        captured = {}
-
-        def fake_run(argv, **kw):
-            captured["argv"] = argv
-            captured["kw"] = kw
-            return self._cp(stdout="")
-        with patch.object(pipeline.subprocess, "run", side_effect=fake_run):
-            pipeline.list_open_prs("o", "r")
-        self.assertIsInstance(captured["argv"], list)     # never a shell string
-        self.assertNotIn("shell", captured["kw"])         # never shell=True
-        # argv[0] is a VALIDATED absolute gh path (shared with the dashboard PR
-        # panel's resolver), deliberately not a bare "gh" off PATH.
-        self.assertTrue(os.path.isabs(captured["argv"][0]), captured["argv"][0])
-        self.assertEqual(os.path.basename(captured["argv"][0]), "gh")
-        self.assertEqual(captured["argv"][1:3],
-                         ["api", "repos/o/r/pulls?state=open&per_page=100"])
-        # github.com is pinned EXPLICITLY too: omitting --hostname would let
-        # the gh CLI's configured default host (GH_HOST) decide the instance.
-        i = captured["argv"].index("--hostname")
-        self.assertEqual(captured["argv"][i + 1], "github.com")
+        [call] = cli.calls
+        self.assertEqual(call["command"], "GET repos/{owner}/{repo}/pulls")
+        self.assertEqual(call["args"][:2], ["api", "repos/o/r/pulls?state=open&per_page=100"])
+        self.assertIsNone(call["input_text"])
+        i = call["args"].index("--hostname")
+        self.assertEqual(call["args"][i + 1], "github.com")
 
     def test_ghe_host_routes_to_that_instance(self):
-        captured = {}
-
-        def fake_run(argv, **kw):
-            captured["argv"] = argv
-            return self._cp(stdout="")
-        with patch.object(pipeline.subprocess, "run", side_effect=fake_run):
-            pipeline.list_open_prs("o", "r", host="acme.ghe.com")
+        cli = self._bind()
+        pipeline.list_open_prs("o", "r", host="acme.ghe.com")
         # A GHE repo is enumerated against ITS instance's API, not api.github.com.
-        i = captured["argv"].index("--hostname")
-        self.assertEqual(captured["argv"][i + 1], "acme.ghe.com")
+        argv = cli.calls[0]["args"]
+        i = argv.index("--hostname")
+        self.assertEqual(argv[i + 1], "acme.ghe.com")
 
     def test_nonzero_exit_raises(self):
-        with patch.object(pipeline.subprocess, "run",
-                          return_value=self._cp(returncode=1, stderr="gh: not logged in")):
-            with self.assertRaises(RuntimeError) as ctx:
-                pipeline.list_open_prs("o", "r")
+        self._bind(lambda _args, _input: GhResult(returncode=1, stderr="gh: not logged in"))
+        with self.assertRaises(RuntimeError) as ctx:
+            pipeline.list_open_prs("o", "r")
         self.assertIn("not logged in", str(ctx.exception))
 
     def test_missing_gh_raises(self):
-        with patch.object(pipeline.subprocess, "run", side_effect=FileNotFoundError()):
-            with self.assertRaises(RuntimeError):
-                pipeline.list_open_prs("o", "r")
+        self._bind(lambda _args, _input: GhResult(error="gh_unavailable"))
+        with self.assertRaises(RuntimeError) as ctx:
+            pipeline.list_open_prs("o", "r")
+        self.assertIn("not installed", str(ctx.exception))
 
     def test_timeout_raises(self):
-        with patch.object(pipeline.subprocess, "run",
-                          side_effect=subprocess.TimeoutExpired("gh", 60)):
-            with self.assertRaises(RuntimeError):
-                pipeline.list_open_prs("o", "r")
+        self._bind(lambda _args, _input: GhResult(error="timeout"))
+        with self.assertRaises(RuntimeError) as ctx:
+            pipeline.list_open_prs("o", "r")
+        self.assertIn("timed out", str(ctx.exception))
+
+    def test_a_refusal_raises(self):
+        # The owner has not approved the command yet: a setup refusal, worded so
+        # the person knows what to do, never an empty list.
+        self._bind(lambda _args, _input: GhResult(refused="command_not_approved"))
+        with self.assertRaises(RuntimeError) as ctx:
+            pipeline.list_open_prs("o", "r")
+        self.assertIn("approved", str(ctx.exception))
+
+    def test_no_gateway_gh_raises(self):
+        # The autouse context runs no gh for this app: refused, never empty.
+        with self.assertRaises(RuntimeError):
+            pipeline.list_open_prs("o", "r")
 
     def test_unparseable_nonempty_output_raises(self):
         # gh exit 0 but non-empty, non-JSONL output must NOT masquerade as "no PRs".
-        with patch.object(pipeline.subprocess, "run",
-                          return_value=self._cp(stdout="{\n  \"url\": \"x\"\n}\n")):
-            with self.assertRaises(RuntimeError):
-                pipeline.list_open_prs("o", "r")
+        self._bind(lambda _args, _input: "{\n  \"url\": \"x\"\n}\n")
+        with self.assertRaises(RuntimeError):
+            pipeline.list_open_prs("o", "r")
 
     def test_truly_empty_output_returns_empty(self):
-        with patch.object(pipeline.subprocess, "run", return_value=self._cp(stdout="")):
-            self.assertEqual(pipeline.list_open_prs("o", "r"), [])
+        self._bind(lambda _args, _input: "")
+        self.assertEqual(pipeline.list_open_prs("o", "r"), [])
 
 
 class TestReviewedIndex(unittest.TestCase):

@@ -577,3 +577,33 @@ class TestRebandOnDismiss(unittest.TestCase):
         out = RP.reband(payload, {"CR-1": {"finding:0": {"reason": "x"}}},
                         self.root, "run-other")
         self.assertEqual(out["rows"][0]["band"], "red")
+
+
+class TestTheReportReadIsTheGatewaysNoFollowRead(unittest.TestCase):
+    """Every report read goes through the backend SDK's no-follow read.
+
+    The reports dir is reachable by the review worker, so a read that follows a name
+    there can be pointed anywhere the gateway can read. A host without the SDK's
+    read gets every report refused, never read by name.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.root = Path(self.tmp) / "apps" / "code-review-sage"
+        store.ensure_layout(self.root)
+        results.write_result(_rec("CR-1", red=1), self.root, "run-x")
+        RP.generate(self.root, run_id="run-x")
+
+    def test_the_read_is_the_backend_sdks(self):
+        from kiro_crew.apps import backend_sdk
+
+        self.assertIs(RP.read_bytes_nofollow, backend_sdk.read_bytes_nofollow)
+        self.assertIsNotNone(RP.read_report(self.root, "run-x"))
+
+    def test_without_it_a_real_report_is_refused_not_read_by_name(self):
+        html = RP.reports_dir(self.root, "run-x") / "focus-report.html"
+        self.assertTrue(html.is_file())
+        with mock.patch.object(RP, "read_bytes_nofollow", None):
+            self.assertIsNone(RP.read_report(self.root, "run-x"))
+            self.assertIsNone(RP.read_within_reports(html, self.root, "run-x"))

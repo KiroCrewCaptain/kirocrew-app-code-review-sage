@@ -25,7 +25,7 @@ from unittest import mock
 from code_review_sage.sage_lib import report as RP  # noqa: N812
 from code_review_sage.sage_lib import results
 from code_review_sage.sage_lib import review_driver as D  # noqa: N812
-from code_review_sage.sage_lib import store
+from code_review_sage.sage_lib import store, workspace
 
 
 def _rec(change_id, verdict="PASS", risk="low", blast="SMALL", red=0, yellow=0,
@@ -223,6 +223,18 @@ class TestRunDirLifecycle(_RootTest):
         self.assertTrue(store.run_dir("run-a", self.root).exists())
         self.assertTrue(store.remove_run_dir("run-a", self.root))  # a later delete finishes
 
+    def test_a_reviews_work_dir_lives_in_its_run_and_goes_with_it(self):
+        # The folder the reviewer reads is per run, so dismissing the run removes
+        # the fetched change with it; outside a run it never lands under runs/.
+        wd = workspace.work_dir("run-a", "GH-o-r-1", self.root)
+        self.assertEqual(wd.parent.parent, store.run_dir("run-a", self.root))
+        store.mkdir_refusing_links(wd)
+        (wd / workspace.CHANGE_FILE).write_text("{}", encoding="utf-8")
+        self.assertTrue(store.remove_run_dir("run-a", self.root))
+        self.assertFalse(wd.exists())
+        shared = workspace.work_dir(None, "GH-o-r-1", self.root)
+        self.assertNotIn("runs", shared.relative_to(store.data_dir(self.root)).parts)
+
     def test_list_run_ids_reflects_on_disk_dirs(self):
         self.assertEqual(store.list_run_ids(self.root), [])
         store.ensure_run_layout("run-a", self.root)
@@ -296,44 +308,37 @@ class TestRunReviewScoping(unittest.TestCase):
         self.archived.append(html)
         return "sage-report-test"
 
-    def _fake_dispatch(self, run_id=None, verdict="PASS"):
-        """Single-pass reviewer model (mirrors test_review_driver._fake_dispatch)
-        but writes/reads under ``run_id`` so the driver's run-scoped read hits the
-        same file the (fake) worker wrote."""
+    def _fake_dispatch(self, verdict="PASS"):
+        """Single-pass reviewer model (mirrors test_review_driver._fake_dispatch):
+        a review task answers its complete record in the response envelope, which
+        the driver persists under the run's own scope. Nothing else is ever
+        dispatched (a draft is posted by the app's own code, and only on opt-in)."""
         def dispatch(task, timeout=0):
             with self.lock:
                 self.calls.append(task)
             m = re.search(r"CR-\d+", task)
-            if m:
+            if m and "SINGLE thorough pass" in task:
                 cid = m.group(0)
-                if "SINGLE thorough pass" in task:
-                    return {"ok": True, "error": "", "output": _worker_response(task, {
-                        "schema": "code-review-sage-result", "version": 1,
-                        "change_id": cid, "platform": "github",
-                        "repo_identity": "github.com/o/r", "revision": "1",
-                        "phase1": {"gate_verdict": verdict, "design_risk": "low",
-                                   "criticality": "low"},
-                        "blast_radius": {"rating": "SMALL", "signals": {}},
-                        "counts": {"red": 0, "yellow": 1},
-                        "findings": [{"dimension": "correctness", "severity": "yellow",
-                                      "file": "f", "line": 1, "snippet": "x",
-                                      "observation": "o", "consequence": "c",
-                                      "suggestion": "s"}],
-                        "deep_reviewed": True, "title": cid,
-                        "files_covered": ["f"], "coverage_complete": True,
-                    })}
-                elif "pre-redacted DRAFT review comments" in task:
-                    rec = results.read_result(cid, self.root, run_id=run_id) or {}
-                    pending = rec.get("pending_comments", []) or []
-                    rec["posted_comments"] = len(pending)
-                    rec["design_comment_posted"] = any(
-                        e.get("kind") == "design" for e in pending)
-                    results.write_result(rec, self.root, run_id=run_id)
+                return {"ok": True, "error": "", "output": _worker_response(task, {
+                    "schema": "code-review-sage-result", "version": 1,
+                    "change_id": cid, "platform": "github",
+                    "repo_identity": "github.com/o/r", "revision": "1",
+                    "phase1": {"gate_verdict": verdict, "design_risk": "low",
+                               "criticality": "low"},
+                    "blast_radius": {"rating": "SMALL", "signals": {}},
+                    "counts": {"red": 0, "yellow": 1},
+                    "findings": [{"dimension": "correctness", "severity": "yellow",
+                                  "file": "f", "line": 1, "snippet": "x",
+                                  "observation": "o", "consequence": "c",
+                                  "suggestion": "s"}],
+                    "deep_reviewed": True, "title": cid,
+                    "files_covered": ["f"], "coverage_complete": True,
+                })}
             return {"ok": True, "output": "done", "error": ""}
         return dispatch
 
     def test_run_review_run_id_writes_report_into_run_dir(self):
-        out = D.run_review(["CR-1"], dispatch=self._fake_dispatch(run_id="run-x"),
+        out = D.run_review(["CR-1"], dispatch=self._fake_dispatch(),
                            archiver=self._archiver, root=self.root, run_id="run-x")
         self.assertTrue(out["ok"])
         self.assertEqual(out["report_slug"], "sage-report-test")
@@ -346,7 +351,7 @@ class TestRunReviewScoping(unittest.TestCase):
         self.assertFalse((store.data_dir(self.root) / "reports" / "report.json").is_file())
 
     def test_run_review_run_id_scopes_result_records(self):
-        D.run_review(["CR-1", "CR-2"], dispatch=self._fake_dispatch(run_id="run-y"),
+        D.run_review(["CR-1", "CR-2"], dispatch=self._fake_dispatch(),
                      generate_report=False, root=self.root, run_id="run-y")
         # records live under the run's private dir, not the shared one
         self.assertEqual(len(results.list_results(self.root, "run-y")), 2)
@@ -361,14 +366,21 @@ class TestRunReviewScoping(unittest.TestCase):
             with plock:
                 seen.append((cid, phase))
 
+        prepared = []
+
+        def prepare(link, change_id, **kwargs):
+            prepared.append(change_id)
+            raise AssertionError("a cancelled change must not be fetched")
+
         out = D.run_review(["CR-1", "CR-2", "CR-3"],
-                           dispatch=self._fake_dispatch(run_id="run-c"),
+                           dispatch=self._fake_dispatch(), prepare_workspace=prepare,
                            generate_report=False, root=self.root, run_id="run-c",
                            cancelled=lambda: True, progress=prog)
 
-        # every change reported cancelled, none dispatched
+        # every change reported cancelled, none fetched or dispatched
         self.assertEqual(out["cancelled"], 3)
-        self.assertEqual(self.calls, [])   # NO review/poster task dispatched at all
+        self.assertEqual(prepared, [])
+        self.assertEqual(self.calls, [])   # NO task dispatched at all
         self.assertFalse(any("SINGLE thorough pass" in c for c in self.calls))
 
         # each change surfaced via the progress callback as 'cancelled'
@@ -386,7 +398,7 @@ class TestRunReviewScoping(unittest.TestCase):
 
     def test_run_review_cancelled_false_behaves_normally(self):
         out = D.run_review(["CR-1", "CR-2"],
-                           dispatch=self._fake_dispatch(run_id="run-n"),
+                           dispatch=self._fake_dispatch(),
                            archiver=self._archiver, root=self.root, run_id="run-n",
                            cancelled=lambda: False)
         self.assertTrue(out["ok"])

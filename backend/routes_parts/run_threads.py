@@ -180,10 +180,9 @@ async def _handle_run_delete(request: web.Request) -> web.Response:
             )
         if run.get("posting"):
             # Posting runs on a TERMINAL run, so the status check above does not
-            # cover it. The poster is mid-flight through the shared staging dir and
-            # may still be delivering to the pull request; removing the run now
-            # loses the record of what landed and lets the poster recreate an
-            # orphan run dir after the delete.
+            # cover it. The poster may still be delivering to the pull request;
+            # removing the run now loses the record of what landed and lets the
+            # confirmed delivery's write recreate an orphan run dir after the delete.
             return web.json_response(
                 {
                     "code": "run_posting",
@@ -219,17 +218,17 @@ async def _handle_run_archive(request: web.Request) -> web.Response:
             {"ok": True, "run_id": run_id, "report_slug": existing, "created": False}
         )
     rd = store.run_dir(run_id) / "report" / "focus-report.html"
+    loop = asyncio.get_running_loop()
 
     def _archive() -> str | None:
-        # Not `read_text`: the report dir is worker-reachable, so a planted
-        # symlink at this name would be followed and a local file the dashboard
-        # must never see would be archived as a shareable artifact. The shared
-        # helper opens O_NOFOLLOW within the reports dir and returns None on a
-        # plant, which lands on the same 502 as a missing report.
+        # Not `read_text`: a planted symlink at this name would be followed and a
+        # local file the dashboard must never see would be archived as a shareable
+        # artifact. The shared helper opens O_NOFOLLOW within the reports dir and
+        # returns None on a plant, which lands on the same 502 as a missing report.
         html_body = report.read_within_reports(rd, None, run_id)
         if html_body is None:
             return None
-        return review_driver.archive_report(html_body)
+        return review_driver.archive_report(html_body, loop=loop)
 
     slug = await asyncio.to_thread(_archive)
     if not slug:

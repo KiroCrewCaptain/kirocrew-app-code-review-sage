@@ -1,7 +1,8 @@
 """The review settings: model, effort, active namespaces and concurrency.
 
-The selectable models, the model validator, the ``review`` section read and
-atomic write, and the settings endpoint with its audit. New settings go here.
+The selectable models (the dashboard's own list, ``ctx.model_list``), the model
+validator, the ``review`` section read and atomic write, and the settings endpoint
+with its audit. New settings go here.
 
 Composed onto ``backend/routes.py``;
 see this package's ``__init__``.
@@ -16,12 +17,11 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ..routes import (
-        _KNOWN_MODELS,
+        _lib_host,
         atomic_write,
         learning,
         loads_user_json,
         logger,
-        model_registry,
         read_bytes_with_retry,
         require_owner_dashboard_request,
         sel,
@@ -38,37 +38,56 @@ if TYPE_CHECKING:
 # settings view that also enumerates available models, efforts, and namespaces.
 
 
-def _load_known_models() -> list[str]:
-    """Selectable models for the review-settings dropdown — the registry's
-    CANONICAL keys (the bracket-free registry names), which are the wire/persisted format
-    the review worker consumes, NOT the provider ids from ``available_models``.
+#: The longest model list this page offers; the dashboard's own is far shorter.
+_MAX_MODELS = 500
 
-    Provider ids carry a ``[1m]`` capability suffix (e.g.
-    ``global.anthropic.claude-opus-4-8[1m]``); the brackets fail ``_valid_model``'s
-    safe-token check, so sourcing the dropdown from provider ids made every 1M
-    variant unselectable (the PUT 400'd and the dropdown snapped back — only the
-    bracket-free plain ids survived). Canonical keys are bracket-free tokens that
-    both pass validation AND match what ``review_pool`` writes into the worker's
-    cli.json overlay. Empty on failure; the UI still offers 'Default (agent config)'."""
-    try:
-        return [row["model_name"] for row in model_registry.display_list("claude_code")]
-    except Exception:  # pragma: no cover - defensive
+
+async def _host_models(request: web.Request) -> list[str]:
+    """The model ids the dashboard's own picker offers, for the settings dropdown.
+
+    ``ctx.model_list(request)`` (App Kit level 26) is the gateway's ``GET
+    /api/models`` for the configured harness, narrowed to what the signed-in account
+    is served, ``auto`` first. Its rows carry a ``model_id``, the wire id the session
+    takes. Empty when the seam is missing or answers an error (a signed-out or cold
+    harness); the page still offers 'Default (agent config)'.
+    """
+    model_list = getattr(_lib_host.bound(), "model_list", None)
+    if not callable(model_list) or _lib_host.seam("model_list") is None:
         return []
-
-
-def _known_models() -> list[str]:
-    """Back-compat accessor for the known-model allowlist (the facade's ``_KNOWN_MODELS``)."""
-    return _KNOWN_MODELS
+    try:
+        resp = await model_list(request)
+    except Exception:  # noqa: BLE001 - no list is the page's own fallback
+        logger.debug("code-review-sage: the model list could not be read", exc_info=True)
+        return []
+    if getattr(resp, "status", 500) != 200:
+        return []
+    try:
+        rows = json.loads(getattr(resp, "text", "") or "[]")
+    except (TypeError, ValueError):
+        return []
+    ids: list[str] = []
+    for row in rows if isinstance(rows, list) else []:
+        mid = row.get("model_id") if isinstance(row, dict) else row
+        if isinstance(mid, str) and mid and mid not in ids and _valid_model(mid):
+            ids.append(mid)
+    return ids[:_MAX_MODELS]
 
 
 def _valid_model(m: str) -> bool:
-    """A model id is acceptable if it is a safe token (it becomes a cli.json
-    overlay key for the worker subprocess) and, when the registry is available,
-    is one it knows."""
-    if not m or len(m) > 64 or not all(c.isalnum() or c in "._-" for c in m):
+    """A model id is acceptable when it has the shape the dashboard's picker accepts.
+
+    The gateway's own shape check (``is_model_picker_id``, SDK level 26); without it,
+    a safe token of letters, digits and ``._-:[]/`` up to 128 characters that starts
+    with a letter or a digit, as the picker's does. Whether the
+    account can run the id is a question only a session answers, and the pool checks
+    the id again before a review opens one.
+    """
+    if not isinstance(m, str) or not m:
         return False
-    known = _KNOWN_MODELS
-    return (m in known) if known else True
+    check = _lib_host.sdk("is_model_picker_id")
+    if callable(check):
+        return bool(check(m))
+    return len(m) <= 128 and m[0].isalnum() and all(c.isalnum() or c in "._-:[]/" for c in m)
 
 
 def _load_review_section() -> dict:
@@ -112,9 +131,8 @@ def _write_review_section(patch: dict) -> dict:
     if "model" in patch:
         m = patch["model"]
         # Empty/None clears the override (inherits the system/agent default model).
-        # A non-empty value is validated (safe token + known to the registry when
-        # available) before persisting, since it later becomes a cli.json overlay
-        # key for the review worker subprocess — raw request input must not reach it.
+        # A non-empty value is validated (the picker's own id shape) before it is
+        # persisted, since it later reaches the review session as its model.
         if not m:
             review["model"] = None
         elif _valid_model(str(m)):
@@ -153,6 +171,8 @@ async def _handle_settings(request: web.Request) -> web.Response:
        PUT  body {model?, effort?, active_namespaces?} -> {ok, settings}."""
     # fmt: on
     if request.method == "GET":
+        models = await _host_models(request)
+
         # All of this is synchronous file IO (config read + namespaces dir walk +
         # reviewer_info file read) — offload to a thread so it never blocks the
         # shared gateway event loop.
@@ -169,7 +189,7 @@ async def _handle_settings(request: web.Request) -> web.Response:
                     reviewer = None
             return {
                 "settings": _load_review_section(),
-                "models": _known_models(),
+                "models": models,
                 "efforts": list(review_pool.VALID_EFFORTS),
                 "namespaces": namespaces,
                 "reviewer": reviewer,

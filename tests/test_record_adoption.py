@@ -84,38 +84,6 @@ class TestRecordContractAtRead(_Base):
         self.assertIsNone(results.read_result("CR-nophase", self.root))
 
 
-class TestAdoption(_Base):
-    def test_adopts_a_shared_record_into_the_run_dir(self):
-        results.write_result(_record(), self.root)          # worker's path
-        self.assertTrue(results.adopt_from_shared("CR-1", self.root, "run-a"))
-        # Present in the run, gone from the staging dir.
-        self.assertIsNotNone(results.read_result("CR-1", self.root, "run-a"))
-        self.assertIsNone(results.read_result("CR-1", self.root, None))
-
-    def test_adoption_is_a_no_op_when_the_worker_wrote_nothing(self):
-        # Must be reported as a failed change, not a silently empty report.
-        self.assertFalse(results.adopt_from_shared("CR-1", self.root, "run-a"))
-        self.assertIsNone(results.read_result("CR-1", self.root, "run-a"))
-
-    def test_adoption_without_a_run_id_does_nothing(self):
-        results.write_result(_record(), self.root)
-        self.assertFalse(results.adopt_from_shared("CR-1", self.root, None))
-        # The legacy path is untouched, so the standalone CLI still works.
-        self.assertIsNotNone(results.read_result("CR-1", self.root, None))
-
-    def test_publish_makes_a_run_record_visible_to_the_poster(self):
-        results.write_result(_record(), self.root, "run-a")
-        self.assertTrue(results.publish_to_shared("CR-1", self.root, "run-a"))
-        self.assertIsNotNone(results.read_result("CR-1", self.root, None))
-        # And the run keeps its own copy.
-        self.assertIsNotNone(results.read_result("CR-1", self.root, "run-a"))
-
-    def test_records_do_not_leak_between_runs(self):
-        results.write_result(_record(), self.root)
-        results.adopt_from_shared("CR-1", self.root, "run-a")
-        self.assertIsNone(results.read_result("CR-1", self.root, "run-b"))
-
-
 class TestDriverResponseHandoff(_Base):
     """A valid response is persisted directly into the run directory."""
 
@@ -174,13 +142,13 @@ if __name__ == "__main__":  # pragma: no cover
 
 
 class TestStagingResidue(unittest.TestCase):
-    """A crash between the worker's staging write and adoption leaves an orphan.
+    """A record left in the shared dir by an earlier run is never this run's review.
 
     Nothing reaps the shared dir (the orphan reaper walks only ``data/runs/``), so
-    without a sweep at run start the next review of that change whose worker
-    records nothing adopts the residue and reports a stale review as a fresh
-    success -- and the change is then durably marked reviewed at the NEW head, so
-    it is never re-reviewed there.
+    a driver that adopted what it found there would report a stale review as a
+    fresh success for a change whose worker answered nothing -- and the change
+    would then be durably marked reviewed at the NEW head, so it is never
+    re-reviewed there. The record comes from the response envelope or not at all.
     """
 
     def setUp(self):

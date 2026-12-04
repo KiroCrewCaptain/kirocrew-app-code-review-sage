@@ -4,11 +4,13 @@ Kiro Crew adopts a user's built-in record onto this repository in place, at a
 pinned commit, with no consent dialog, so the tree must be something it can take
 over unchanged:
 
-- the same name, version, permissions, platform and ``defaultEnabled`` as the
-  built-in (``tests/fixtures/builtin-app.json`` is its manifest on Kiro Crew
-  ``main``, at the version the release that pins this commit gives it: a
-  first-adoption pin's version equals the wheel built-in's). A widened grant would be held back or force the app
-  off, and adoption refuses that;
+- the same name, permissions, platform and ``defaultEnabled`` as the built-in
+  (``tests/fixtures/builtin-app.json`` is its manifest on Kiro Crew ``main``), and
+  a version at or after the built-in's, so adoption is never a downgrade. A
+  widened grant would be held back or force the app off, and adoption refuses that;
+- the review runs as this app's own reviewer agent, which this tree ships and the
+  built-in does not: it can read and search and nothing else, and it approves no
+  call itself, so every call it makes is the gateway's to allow;
 - hooks that load the way the gateway loads them: from their file path into a
   synthetic package, with the routes and the review library reached relatively,
   and one routes module shared by all three hooks;
@@ -20,7 +22,8 @@ over unchanged:
 - ``minKiroCrewVersion`` set, so a host without the App Kit seams refuses a
   fresh install instead of serving a half-working app;
 - no hardcoded model id anywhere: the review's model is the user's pick or the
-  host's default, never a literal that fails for an account not entitled to it;
+  session's own default, never a literal that fails for an account not entitled
+  to it;
 - the two skills, byte for byte the built-in's, so the materialized skill names
   and the reviewer's instructions do not change on adoption.
 """
@@ -115,8 +118,18 @@ _STATIC_IMPORT = re.compile(
 )
 
 
+#: The reviewer agent this tree ships (``agents/<name>.json``).
+_REVIEWER = "code-review-sage-reviewer"
+
+
 def _manifest() -> dict:
     return json.loads((APP_ROOT / "app.json").read_text(encoding="utf-8"))
+
+
+def _version(text: str) -> tuple[int, ...]:
+    """``1.2.3`` as ``(1, 2, 3)``, so versions compare as versions, not as text."""
+    assert re.fullmatch(r"\d+\.\d+\.\d+", text), f"not a release version: {text!r}"
+    return tuple(int(part) for part in text.split("."))
 
 
 def _builtin() -> dict:
@@ -186,10 +199,32 @@ class TestTheManifest(unittest.TestCase):
 
     def test_what_adoption_compares_is_the_builtins(self) -> None:
         manifest, builtin = _manifest(), _builtin()
-        for key in ("name", "version", "permissions", "dependencies", "defaultEnabled"):
+        for key in ("name", "permissions", "dependencies", "defaultEnabled"):
             with self.subTest(field=key):
                 self.assertEqual(manifest.get(key), builtin.get(key))
         self.assertEqual(manifest["platform"], builtin["platform"])
+
+    def test_the_version_is_at_or_after_the_builtins(self) -> None:
+        self.assertGreaterEqual(
+            _version(_manifest()["version"]), _version(_builtin()["version"])
+        )
+
+    def test_the_review_runs_as_unattended_agent_turns(self) -> None:
+        permissions = _manifest()["permissions"]
+        self.assertIs(permissions["agentTurns"], True)
+        self.assertIs(permissions["unattended"], True)
+        # The report archive's one grant: the artifact list and create, exactly. The
+        # delete of this app's own report is under its own prefix.
+        self.assertEqual(
+            [entry for entry in permissions["api"] if "artifacts" in entry], ["=/api/artifacts"]
+        )
+
+    def test_the_one_notification_channel_is_the_one_a_finished_run_pushes_on(self) -> None:
+        from code_review_sage.sage_lib import gateway_api
+
+        channels = _manifest()["notifications"]["channels"]
+        self.assertEqual([channel["id"] for channel in channels], ["reviews"])
+        self.assertEqual(gateway_api.NOTIFY_CHANNEL, "reviews")
 
     def test_declares_nothing_adoption_cannot_carry(self) -> None:
         manifest = _manifest()
@@ -256,13 +291,51 @@ class TestTheManifest(unittest.TestCase):
     def test_declares_the_builtins_skills_and_nothing_more(self) -> None:
         manifest = _manifest()
         self.assertEqual(manifest["skills"], _builtin()["skills"])
-        for key in ("agents", "mcpServers", "crons"):
+        for key in ("mcpServers", "crons"):
             with self.subTest(field=key):
                 self.assertNotIn(key, manifest)
                 self.assertNotIn(key, _builtin())
+        # The reviewer agent is this tree's own; the built-in reviewed on a runtime
+        # of its own and shipped none.
+        self.assertEqual(manifest["agents"], [f"agents/{_REVIEWER}.json"])
+        self.assertNotIn("agents", _builtin())
         for skill in manifest["skills"]:
             with self.subTest(skill=skill):
                 self.assertTrue((APP_ROOT / skill / "SKILL.md").is_file())
+
+    def test_the_reviewer_reads_and_searches_and_approves_nothing_itself(self) -> None:
+        """An unattended reviewer whose every call is the gateway's to allow.
+
+        A spec key that grants a call without the gateway's check (an allowlist, a
+        tool's own settings, an MCP server's auto-approve, a permissions allow
+        rule) would let the reviewer reach past its folder with nobody watching.
+        """
+        from code_review_sage.sage_lib import review_pool
+
+        [entry] = _manifest()["agents"]
+        path = APP_ROOT / entry
+        self.assertTrue(path.is_file(), entry)
+        spec = json.loads(path.read_text(encoding="utf-8"))
+        self.assertIsInstance(spec, dict)
+        self.assertEqual(spec["name"], _REVIEWER)
+        self.assertEqual(spec["name"], review_pool.REVIEW_AGENT)
+        self.assertEqual(sorted(spec["tools"]), ["fs_read", "grep"])
+        self.assertEqual(sorted(spec["tools"]), sorted(review_pool.REVIEW_TOOLS))
+        self.assertIs(spec["includeMcpJson"], False)
+        self.assertIs(spec.get("useLegacyMcpJson", False), False)
+        for key in ("allowedTools", "toolsSettings"):
+            with self.subTest(key=key):
+                self.assertNotIn(key, spec)
+        servers = spec.get("mcpServers") or {}
+        self.assertIsInstance(servers, dict)
+        for name, server in servers.items():
+            with self.subTest(server=name):
+                self.assertFalse(isinstance(server, dict) and server.get("autoApprove"))
+        permissions = spec.get("permissions") or {}
+        self.assertIsInstance(permissions, dict)
+        self.assertFalse(permissions.get("allow"), "a permissions allow rule approves a call")
+        # No model named: the review's model is the person's pick or the session's own.
+        self.assertNotIn("model", spec)
 
     def test_the_skills_are_the_builtins_byte_for_byte(self) -> None:
         """Pinned by digest: the reviewer's instructions are part of what adoption keeps.
@@ -356,15 +429,14 @@ class TestNoHardcodedModel(unittest.TestCase):
                         found.append(f"{path.relative_to(APP_ROOT)}: {m.group(0)}")
         self.assertEqual(found, [])
 
-    def test_the_default_model_is_the_hosts(self) -> None:
-        """No configured model means the reviewer agent's model, else the host default."""
+    def test_no_configured_model_is_the_sessions_own_default(self) -> None:
+        """No configured model means the pool picks the session's own default."""
         from code_review_sage.sage_lib import review_pool, store
 
         self.assertIsNone(store.DEFAULT_CONFIG["review"]["model"])
-        self.assertEqual(review_pool._DEFAULT_REVIEW_MODEL, review_pool._SYSTEM_DEFAULT_MODEL)
-        from kiro_crew.config.loader import DEFAULT_MODEL
-
-        self.assertEqual(review_pool._SYSTEM_DEFAULT_MODEL, DEFAULT_MODEL)
+        info = review_pool.reviewer_info()
+        self.assertEqual(info["model"], "")
+        self.assertEqual(info["model_source"], "agent-default")
 
 
 class TestTheTreeIsAdoptable(unittest.TestCase):

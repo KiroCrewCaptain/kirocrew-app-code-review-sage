@@ -97,13 +97,16 @@ _MOVED: dict[str, str] = {
     ),
     **dict.fromkeys(
         (
-            "_load_known_models _known_models _valid_model _load_review_section"
-            " _write_review_section _handle_settings"
+            "_host_models _valid_model _load_review_section _write_review_section"
+            " _handle_settings"
         ).split(),
         "settings",
     ),
     **dict.fromkeys(
-        "_handle_namespaces _handle_learnings _consolidate_bg _handle_consolidate".split(),
+        (
+            "_handle_namespaces _handle_learnings _without_fence _consolidate_bg"
+            " _handle_consolidate"
+        ).split(),
         "namespaces",
     ),
 }
@@ -125,25 +128,27 @@ _PROCESS_STATE = frozenset(
         "_CANCELLED",
         "_PROGRESS_LOCK",
         "_TASKS",
-        "_APP_STATE",
-        "_KNOWN_MODELS",
         "_CONSOLIDATING",
         "_CONSOLIDATE_STATE",
+        "_SWEEPER",
     }
 )
 #: The state a load creates afresh: two loads must never share one of these objects.
 _FRESH_STATE = _PROCESS_STATE - {"_RUNS_MAX"}
 
-#: What the facade keeps for itself: the follow-up endpoints, the registration table, the
-#: hooks and the two built-in names it binds over the App Kit seams.
+#: What the facade keeps for itself: the follow-up endpoints and their reach to
+#: ``ctx.chat_launch``, the registration table, the hooks and the two built-in names it
+#: binds over the App Kit seams.
 _KEPT_IN_FACADE = (
     "_chat_params",
+    "_chat_launch",
+    "_prepare_followup",
     "_handle_chat_get",
     "_handle_followup_start",
-    "_followup_session_exists",
-    "_ensure_followup_folder",
     "_change_title",
     "_followup_sweep_loop",
+    "_ensure_layout_on_startup",
+    "_reap_on_startup",
     "_by_name",
     "register_routes",
     "on_startup",
@@ -518,6 +523,50 @@ class TestBytecodeSweep:
         assert len(functions) >= _MOVED_FUNCTIONS
         assert unbound_reads(functions) == {}
 
+    def test_the_public_seams_the_parts_read_are_the_facades_own_bindings(self) -> None:
+        """The parts reach the gateway through two facade names: the bound App Kit
+        context (``_lib_host``, ``sage_lib/_host.py``) and the app-token calls
+        (``gateway_api``). Each is the library module itself, on the facade and on a
+        private copy, so a patch of either reaches every part."""
+        from code_review_sage.sage_lib import _host as lib_host
+        from code_review_sage.sage_lib import gateway_api
+
+        reads = {
+            name for fn in part_functions(vars(facade)).values() for name in global_reads(fn.__code__)
+        }
+        assert {"_lib_host", "gateway_api"} <= reads
+        copy = _load_copy("sage_routes_contract_copy_seams")
+        for namespace in (facade, copy):
+            assert namespace._lib_host is lib_host
+            assert namespace.gateway_api is gateway_api
+
+    def test_no_removed_host_name_is_bound_or_read(self) -> None:
+        """The dashboard state, the private host modules and the model registry are
+        gone: nothing binds them on the facade and no composed function reads them."""
+        removed = {
+            "_APP_STATE",
+            "_KNOWN_MODELS",
+            "_known_models",
+            "_load_known_models",
+            "hooks",
+            "model_registry",
+            "home_owner_of",
+            "next_folder_order",
+            "_followup_session_exists",
+            "_ensure_followup_folder",
+        }
+        assert removed & set(vars(facade)) == set()
+        functions = {
+            **part_functions(vars(facade)),
+            **{name: getattr(facade, name) for name in _KEPT_IN_FACADE},
+        }
+        readers = {
+            (name, fn_name)
+            for fn_name, fn in functions.items()
+            for name in global_reads(fn.__code__) & removed
+        }
+        assert readers == set()
+
     def test_the_sweep_reports_a_planted_unbound_read_in_a_nested_function(self) -> None:
         code = compile(
             "def reads():\n"
@@ -602,7 +651,7 @@ class TestPatchReach:
         assert {
             "_RUNS",
             "_save_runs",
-            "_KNOWN_MODELS",
+            "_notify_finished",
             "_post_comments_bg",
         } <= set(patched)
         missing = sorted(name for name in patched if name not in vars(facade))
@@ -622,7 +671,7 @@ class TestPatchReach:
         assert {
             "_RUNS",
             "_save_runs",
-            "_KNOWN_MODELS",
+            "_notify_finished",
             "_write_runs",
             "_post_comments_bg",
         } <= reached

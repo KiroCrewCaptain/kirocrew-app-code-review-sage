@@ -4,9 +4,9 @@ The move keeps ``data/`` and replaces the old folder with this tree, and it is
 refused while the old folder holds an entry beside ``app.json`` that nothing
 rebuilds and this tree does not ship (Kiro Crew's
 ``builtin_adoption_apply._nothing_beside_the_manifest``). A built-in that ran a
-review has ``.kiro/settings/cli.json`` there: the review worker's workspace
-settings, written into its working directory, the app's folder. This tree ships
-``.kiro/`` so that move goes ahead.
+review has ``.kiro/settings/cli.json`` there: the built-in's review worker's
+workspace settings, which it wrote into its working directory, the app's folder.
+This tree ships ``.kiro/`` so that move goes ahead.
 """
 
 from __future__ import annotations
@@ -18,12 +18,13 @@ import unittest
 import unittest.mock
 from pathlib import Path
 
-from code_review_sage.sage_lib import review_pool
-
 from kiro_crew.apps import builtin_adoption_apply, manager
 
 APP_ROOT = Path(__file__).resolve().parents[1]
 NAME = "code-review-sage"
+
+#: The workspace settings a built-in review leaves: its reasoning-effort overlay.
+_BUILTIN_CLI_SETTINGS = {"chat.modelDefaults": {"some-model": {"output_config": {"effort": "high"}}}}
 
 
 def _builtin_record(root: Path) -> Path:
@@ -32,7 +33,9 @@ def _builtin_record(root: Path) -> Path:
     (record / "data").mkdir(parents=True)
     (record / "app.json").write_text("{}", encoding="utf-8")
     (record / "installed.json").write_text("{}", encoding="utf-8")
-    review_pool._write_effort_overlay(str(record), "some-model", "high")
+    settings = record / ".kiro" / "settings"
+    settings.mkdir(parents=True)
+    (settings / "cli.json").write_text(json.dumps(_BUILTIN_CLI_SETTINGS), encoding="utf-8")
     return record
 
 
@@ -44,11 +47,6 @@ class TestTheSwapIsNotRefused(unittest.TestCase):
         patcher = unittest.mock.patch.object(manager, "app_dir", lambda name: self.tmp / "apps" / name)
         patcher.start()
         self.addCleanup(patcher.stop)
-
-    def test_a_review_leaves_its_workspace_settings_beside_app_json(self) -> None:
-        cli = self.record / ".kiro" / "settings" / "cli.json"
-        self.assertTrue(cli.is_file())
-        self.assertIn("chat.modelDefaults", json.loads(cli.read_text(encoding="utf-8")))
 
     def test_this_tree_ships_the_folder_so_the_swap_replaces_it(self) -> None:
         self.assertTrue((APP_ROOT / ".kiro" / "README.md").is_file())
