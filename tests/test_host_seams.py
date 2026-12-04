@@ -189,7 +189,7 @@ class TestTheSdkLookup(unittest.TestCase):
         self.assertEqual(store.crew_home(), Path(config_dir()))
 
     def test_the_slug_grammar_restatement_is_the_hosts(self) -> None:
-        from kiro_crew.artifacts import _SLUG_RE
+        from kiro_crew.artifact_store.rules import _SLUG_RE
 
         self.assertEqual(report._SLUG_RE.pattern, _SLUG_RE.pattern)
 

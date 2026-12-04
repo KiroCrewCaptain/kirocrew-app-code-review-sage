@@ -310,12 +310,12 @@ class TestPlantedReportMetadataCannotBreakTheEndpoint(unittest.TestCase):
     def test_a_real_artifact_slug_survives(self):
         """The constraint must not break the feature it guards.
 
-        Screened against `artifacts._SLUG_RE`, the same grammar the artifact store
+        Screened against `artifact_store.rules._SLUG_RE`, the same grammar the artifact store
         itself enforces, so anything the store could have issued is accepted.
         """
         from code_review_sage.sage_lib import report
 
-        from kiro_crew.artifacts import _SLUG_RE
+        from kiro_crew.artifact_store.rules import _SLUG_RE
 
         slug = "focus-report-cr-1-abc123"
         self.assertTrue(_SLUG_RE.match(slug), "fixture must be a valid slug")
