@@ -504,11 +504,14 @@ def _finding_html(f: dict) -> str:
 #: The marks that end a sentence. A Latin mark ends a sentence only before
 #: whitespace, which keeps "3.5" whole. The CJK 。！？, the Devanagari and Bengali
 #: danda ।॥, the Arabic question mark ؟ and the Urdu full stop ۔ never occur inside
-#: a word, so they end a sentence with or without a following space.
+#: a word, so they end a sentence with or without a following space. A run of marks
+#: ("！？") ends one sentence, so the split comes after the whole run.
 _LATIN_SENTENCE_ENDS = ".!?"
 _SPACELESS_SENTENCE_ENDS = "。！？।॥؟۔"
 _SENTENCE_END = re.compile(
-    rf"(?<=[{re.escape(_LATIN_SENTENCE_ENDS)}])\s+|(?<=[{_SPACELESS_SENTENCE_ENDS}])\s*"
+    rf"(?<=[{re.escape(_LATIN_SENTENCE_ENDS)}])\s+"
+    rf"|(?<=[{_SPACELESS_SENTENCE_ENDS}])\s*"
+    rf"(?=[^\s{re.escape(_LATIN_SENTENCE_ENDS)}{_SPACELESS_SENTENCE_ENDS}])"
 )
 
 
