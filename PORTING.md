@@ -41,7 +41,13 @@ change here.
   kirodotdev/KiroCrew#37492 adds to the built-in's own manifest for the follow-up
   chat, see gap 1; and `githubCli`, the nine `gh` commands this app runs, which
   Kiro Crew App Kit level 31 adds to the built-in's own manifest so the gateway
-  can run them for the app through `ctx.github_cli` without handing it the token), `dependencies` (`commands: ["gh"]`), `platform`,
+  can run them for the app through `ctx.github_cli` without handing it the token;
+  and, which kirodotdev/KiroCrew#46944 adds to the built-in's own manifest for the
+  move onto the public seams, `agentTurns` and `unattended` (a review as an
+  unattended pooled turn of the app's own reviewer agent, App Kit level 44),
+  `=/api/artifacts` (the report archive created with the app's own token) and the
+  poster's two `gh` commands, `POST repos/{owner}/{repo}/pulls/{number}/reviews` and
+  `DELETE repos/{owner}/{repo}/pulls/{number}/reviews/{id}`), `dependencies` (`commands: ["gh"]`), `platform`,
   `defaultEnabled: false`, `skills`, and every display field. 
   `tests/test_manifest_contract.py` compares them with the built-in's manifest
   (`tests/fixtures/builtin-app.json`), because adoption refuses a manifest that
