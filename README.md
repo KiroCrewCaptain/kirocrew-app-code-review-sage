@@ -107,8 +107,10 @@ start a new one (see [Development](#development)).
 4. The app installs switched off. Choose **Enable** on its page.
 
 What you need: Kiro Crew on a Mac, Linux or Windows computer that can already
-chat, running on KAS, Kiro Crew's default engine (reviews do not run on Kiro CLI
-or on another engine yet; the page says so if you start one there), and the
+chat, running on KAS, Kiro Crew's default engine. A Kiro CLI pick runs on KAS too
+when your kiro-cli offers its v3 engine, as current releases do; reviews do not run
+on an older kiro-cli or on another engine yet, and the page says so if you start
+one there. You also need the
 GitHub command-line tool `gh` installed and signed in on that computer for the
 GitHub account that can read your repositories (the page tells you how if it is
 missing).
@@ -201,7 +203,8 @@ If every review fails, check that an ordinary chat works.
 **A review says Code Review Sage cannot review on this engine, or on Kiro CLI.**
 Reviews run on KAS, Kiro Crew's default engine. Set the agent backend
 (`agent.acp_backend`) to `kas` in Kiro Crew's settings, or remove the setting,
-and start the review again.
+and start the review again. On Kiro CLI, updating kiro-cli to a release that
+offers its v3 engine also works: Kiro Crew then runs the Kiro CLI pick on KAS.
 
 **My repository is on GitHub Enterprise.**
 Add the host to `github_hosts` in the app's `config.json` (see
@@ -263,8 +266,9 @@ missing one refuses or degrades the operation, never runs it some other way, and
 (`tests/test_host_seams.py`, `tests/test_no_host_imports.py`).
 
 A review runs on KAS: an unattended task runs only on an engine whose permission
-requests are known, and Kiro CLI reads files without asking, so a review there
-could not be held to its folder.
+requests are known, and Kiro CLI's own engine reads files without asking, so a
+review there could not be held to its folder. A Kiro CLI pick runs on KAS when the
+installed kiro-cli offers its v3 engine, and reviews there.
 
 ### Install from a clone
 
