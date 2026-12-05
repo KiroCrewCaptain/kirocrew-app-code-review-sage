@@ -16,7 +16,7 @@ import { i18nT } from '../i18n'
 import { ErrorNotice } from '@kirocrew/app-sdk/ui'
 export default function RunList({
   runs, loading, error, selectedRunId, onSelect, onNewReview, onDelete,
-  deleting = false,
+  deleting = false, deleteError = null, onDismissDeleteError,
   emptyTitle = 'No reviews yet', emptyHint = 'Pick a pull request to review.',
 }: {
   runs: Run[]
@@ -29,6 +29,9 @@ export default function RunList({
   /** Delete one review and its data. Omitted to render a read-only list. */
   onDelete?: (runId: string) => void
   deleting?: boolean
+  /** Why the last delete did not happen (the backend's own sentence). */
+  deleteError?: string | null
+  onDismissDeleteError?: () => void
   emptyTitle?: string
   emptyHint?: string
 }) {
@@ -52,6 +55,14 @@ export default function RunList({
           {i18nT('apps.codeReviewSage.components.runList.new_review')}
         </button>
       </div>
+      )}
+
+      {/* Outside the scrolling stack, so a refusal of a card far down the list
+          is still in view. */}
+      {deleteError && (
+        <div className="px-2 pb-1.5 flex-shrink-0">
+          <ErrorNotice message={deleteError} onDismiss={onDismissDeleteError} className="mx-1" />
+        </div>
       )}
 
       <div className="relative flex-1 min-h-0">

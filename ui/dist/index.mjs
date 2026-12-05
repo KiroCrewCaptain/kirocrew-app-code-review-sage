@@ -1517,6 +1517,10 @@ function SageProvider({ children, initialRunId }) {
 			invalidateRuns();
 		}
 	});
+	const activeSlug = activeRepo ? repoSlug(activeRepo) : null;
+	useEffect(() => {
+		deleteMut.reset();
+	}, [activeSlug]);
 	const postMut = useMutation({
 		mutationFn: ({ runId, select }) => sageApi.postComments(runId, select),
 		onSuccess: invalidateRuns
@@ -1712,6 +1716,8 @@ function SageProvider({ children, initialRunId }) {
 		cancelling: cancelMut.isPending,
 		deleteRun: (runId) => deleteMut.mutate(runId),
 		deleting: deleteMut.isPending,
+		deleteError: deleteMut.error ?? null,
+		clearDeleteError: () => deleteMut.reset(),
 		archiveRun: (runId) => archiveMut.mutate(runId),
 		archiving: archiveMut.isPending,
 		archiveError: archiveMut.error ?? null,
@@ -3070,48 +3076,59 @@ function RunCard({ run, selected, onSelect, onDelete, deleting = false }) {
 	});
 }
 // src/components/RunList.tsx
-function RunList({ runs, loading, error, selectedRunId, onSelect, onNewReview, onDelete, deleting = false, emptyTitle = "No reviews yet", emptyHint = "Pick a pull request to review." }) {
+function RunList({ runs, loading, error, selectedRunId, onSelect, onNewReview, onDelete, deleting = false, deleteError = null, onDismissDeleteError, emptyTitle = "No reviews yet", emptyHint = "Pick a pull request to review." }) {
 	const showEmpty = !loading && !error && runs.length === 0;
 	return /* @__PURE__ */ jsxs("section", {
 		className: "flex flex-col min-h-0 h-full",
-		children: [onNewReview && /* @__PURE__ */ jsx("div", {
-			className: "px-2 pt-2 pb-1.5 flex-shrink-0",
-			children: /* @__PURE__ */ jsxs("button", {
-				type: "button",
-				onClick: onNewReview,
-				className: "inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-border bg-card px-3 py-2 text-[13px] font-medium text-text transition-colors hover:bg-bg-hover focus-ring-accent cursor-pointer",
-				children: [/* @__PURE__ */ jsx(Plus, {
-					size: 14,
-					"aria-hidden": "true"
-				}), i18nT("apps.codeReviewSage.components.runList.new_review")]
+		children: [
+			onNewReview && /* @__PURE__ */ jsx("div", {
+				className: "px-2 pt-2 pb-1.5 flex-shrink-0",
+				children: /* @__PURE__ */ jsxs("button", {
+					type: "button",
+					onClick: onNewReview,
+					className: "inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-border bg-card px-3 py-2 text-[13px] font-medium text-text transition-colors hover:bg-bg-hover focus-ring-accent cursor-pointer",
+					children: [/* @__PURE__ */ jsx(Plus, {
+						size: 14,
+						"aria-hidden": "true"
+					}), i18nT("apps.codeReviewSage.components.runList.new_review")]
+				})
+			}),
+			deleteError && /* @__PURE__ */ jsx("div", {
+				className: "px-2 pb-1.5 flex-shrink-0",
+				children: /* @__PURE__ */ jsx(ErrorNotice, {
+					message: deleteError,
+					onDismiss: onDismissDeleteError,
+					className: "mx-1"
+				})
+			}),
+			/* @__PURE__ */ jsx("div", {
+				className: "relative flex-1 min-h-0",
+				children: /* @__PURE__ */ jsxs("div", {
+					className: "absolute inset-0 overflow-y-auto scrollbar-none px-2 pb-2 flex flex-col gap-2",
+					style: { scrollbarWidth: "none" },
+					children: [
+						loading && /* @__PURE__ */ jsx(ListSkeleton, {}),
+						error && /* @__PURE__ */ jsx(ErrorNotice, {
+							message: error,
+							askAgent: true,
+							className: "mx-1 my-2"
+						}),
+						showEmpty && /* @__PURE__ */ jsx(EmptyState, {
+							icon: ClipboardList,
+							title: emptyTitle,
+							hint: emptyHint
+						}),
+						!loading && !error && runs.map((run) => /* @__PURE__ */ jsx(RunCard, {
+							run,
+							selected: run.run_id === selectedRunId,
+							onSelect: () => onSelect(run.run_id),
+							onDelete: onDelete ? () => onDelete(run.run_id) : void 0,
+							deleting
+						}, run.run_id))
+					]
+				})
 			})
-		}), /* @__PURE__ */ jsx("div", {
-			className: "relative flex-1 min-h-0",
-			children: /* @__PURE__ */ jsxs("div", {
-				className: "absolute inset-0 overflow-y-auto scrollbar-none px-2 pb-2 flex flex-col gap-2",
-				style: { scrollbarWidth: "none" },
-				children: [
-					loading && /* @__PURE__ */ jsx(ListSkeleton, {}),
-					error && /* @__PURE__ */ jsx(ErrorNotice, {
-						message: error,
-						askAgent: true,
-						className: "mx-1 my-2"
-					}),
-					showEmpty && /* @__PURE__ */ jsx(EmptyState, {
-						icon: ClipboardList,
-						title: emptyTitle,
-						hint: emptyHint
-					}),
-					!loading && !error && runs.map((run) => /* @__PURE__ */ jsx(RunCard, {
-						run,
-						selected: run.run_id === selectedRunId,
-						onSelect: () => onSelect(run.run_id),
-						onDelete: onDelete ? () => onDelete(run.run_id) : void 0,
-						deleting
-					}, run.run_id))
-				]
-			})
-		})]
+		]
 	});
 }
 // src/components/MiddleColumn.tsx
@@ -3175,7 +3192,7 @@ function ReviewQueue() {
 	});
 }
 function MiddleColumn() {
-	const { runs, repoRuns, runsLoading, runsError, selectedRunId, selectRun, listTab, setListTab, activeRepo, setMainView, deleteRun, deleting } = useSage();
+	const { runs, repoRuns, runsLoading, runsError, selectedRunId, selectRun, listTab, setListTab, activeRepo, setMainView, deleteRun, deleting, deleteError, clearDeleteError } = useSage();
 	const slug = activeRepo ? repoSlug(activeRepo) : null;
 	const [allRepos, setAllRepos] = useState(false);
 	const [lastSlug, setLastSlug] = useState(slug);
@@ -3247,6 +3264,8 @@ function MiddleColumn() {
 						onSelect: open,
 						onDelete: deleteRun,
 						deleting,
+						deleteError: deleteError?.message ?? null,
+						onDismissDeleteError: clearDeleteError,
 						onNewReview: () => setListTab("pulls"),
 						emptyTitle: scoped ? i18nT("apps.codeReviewSage.components.middleColumn.no_reviews_for_repo", { repo: slug }) : i18nT("apps.codeReviewSage.components.middleColumn.no_reviews_yet"),
 						emptyHint: scoped ? i18nT("apps.codeReviewSage.components.middleColumn.repo_reviews_appear_here") : i18nT("apps.codeReviewSage.components.middleColumn.pick_a_repo_then_a_pr")
