@@ -101,6 +101,7 @@ export default function MiddleColumn() {
   const {
     runs, repoRuns, runsLoading, runsError, selectedRunId, selectRun,
     listTab, setListTab, activeRepo, setMainView, deleteRun, deleting,
+    deleteError, clearDeleteError,
   } = useSage()
   const slug = activeRepo ? repoSlug(activeRepo) : null
 
@@ -200,6 +201,8 @@ export default function MiddleColumn() {
                 onSelect={open}
                 onDelete={deleteRun}
                 deleting={deleting}
+                deleteError={deleteError?.message ?? null}
+                onDismissDeleteError={clearDeleteError}
                 onNewReview={() => setListTab('pulls')}
                 emptyTitle={scoped
               ? i18nT('apps.codeReviewSage.components.middleColumn.no_reviews_for_repo', { repo: slug })

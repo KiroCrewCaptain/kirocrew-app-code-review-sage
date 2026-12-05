@@ -75,6 +75,11 @@ export interface SageContextValue {
   cancelling: boolean
   deleteRun: (runId: string) => void
   deleting: boolean
+  /** Why the last delete was refused or failed (a running or still-posting
+   *  review cannot be deleted), until it is dismissed, the next delete or
+   *  another repo is opened. */
+  deleteError: Error | null
+  clearDeleteError: () => void
   archiveRun: (runId: string) => void
   archiving: boolean
   archiveError: Error | null
@@ -367,6 +372,12 @@ export function SageProvider({ children, initialRunId }: {
       invalidateRuns()
     },
   })
+  // A refused delete's notice names no review, so it must not stay up over
+  // another repo's list. Keyed on the slug, not the object, so a refetch that
+  // hands back the same repo keeps it.
+  const activeSlug = activeRepo ? repoSlug(activeRepo) : null
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(() => { deleteMut.reset() }, [activeSlug])
   const postMut = useMutation({
     mutationFn: ({ runId, select }: {
       runId: string
@@ -604,6 +615,8 @@ export function SageProvider({ children, initialRunId }: {
     cancelling: cancelMut.isPending,
     deleteRun: (runId: string) => deleteMut.mutate(runId),
     deleting: deleteMut.isPending,
+    deleteError: (deleteMut.error as Error) ?? null,
+    clearDeleteError: () => deleteMut.reset(),
     archiveRun: (runId: string) => archiveMut.mutate(runId),
     archiving: archiveMut.isPending,
     archiveError: (archiveMut.error as Error) ?? null,
