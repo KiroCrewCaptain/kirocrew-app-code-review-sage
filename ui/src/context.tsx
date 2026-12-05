@@ -544,12 +544,15 @@ export function SageProvider({ children, initialRunId }: {
 
   // A restored repo that has since been unpinned would leave the column stuck
   // on a repo the rail no longer lists, so drop it once the real list arrives.
+  // Not while the list is being re-read, nor after a re-read failed: a repo just
+  // added is made active before the refetch that lists it lands, and judging it
+  // against the list from before the add dropped it the moment it was picked.
   useEffect(() => {
     const list = pinnedQuery.data?.repos
-    if (!activeRepo || !list) return
+    if (!activeRepo || !list || !pinnedQuery.isSuccess || pinnedQuery.isFetching) return
     const known = list.some((repo) => sameRepo(repo, activeRepo))
     if (!known) setActiveRepo(null)
-  }, [pinnedQuery.data, activeRepo])
+  }, [pinnedQuery.data, pinnedQuery.isSuccess, pinnedQuery.isFetching, activeRepo])
 
   // Same for a restored review: runs are evicted past a cap, so the id may no
   // longer exist. Clearing it avoids a detail pane waiting on a 404 forever.

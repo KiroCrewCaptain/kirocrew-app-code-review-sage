@@ -1656,9 +1656,14 @@ function SageProvider({ children, initialRunId }) {
 	]);
 	useEffect(() => {
 		const list = pinnedQuery.data?.repos;
-		if (!activeRepo || !list) return;
+		if (!activeRepo || !list || !pinnedQuery.isSuccess || pinnedQuery.isFetching) return;
 		if (!list.some((repo) => sameRepo(repo, activeRepo))) setActiveRepo(null);
-	}, [pinnedQuery.data, activeRepo]);
+	}, [
+		pinnedQuery.data,
+		pinnedQuery.isSuccess,
+		pinnedQuery.isFetching,
+		activeRepo
+	]);
 	useEffect(() => {
 		if (!selectedRunId || !runsQuery.isSuccess || runsQuery.isFetching) return;
 		if (!runs.some((r) => r.run_id === selectedRunId)) {
