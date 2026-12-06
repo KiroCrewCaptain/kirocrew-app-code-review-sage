@@ -3,7 +3,7 @@ import { activeLocale, compareText, fmtDateTime, useAppApi, useChatLauncher, use
 import { Children, cloneElement, createContext, forwardRef, isValidElement, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { AlertCircle, AlertTriangle, ArrowLeft, Brain, Check, CheckCircle2, ChevronDown, ChevronRight, Circle, CircleSlash, ClipboardCheck, ClipboardList, ClipboardPaste, Clock, ExternalLink, EyeOff, FileText, FolderGit2, GitBranch, GitMerge, GitPullRequest, Inbox, Link2, ListChecks, Loader2, Lock, MessageCircle, MessageSquarePlus, PanelLeftClose, Plus, RefreshCw, RotateCcw, ScanSearch, Search, Send, Settings, Share2, ShieldCheck, ShipWheel, Star, Tag, Trash2, TriangleAlert, Wand2, X, XCircle, XOctagon } from "lucide-react";
 import { Fragment, jsx, jsxs } from "react/jsx-runtime";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import * as ui from "@kirocrew/app-sdk/ui";
 import { Clickable, ErrorNotice, MarkdownRenderer } from "@kirocrew/app-sdk/ui";
 import { createPortal } from "react-dom";
@@ -4908,17 +4908,25 @@ function DraftReviewActions({ url, draftDelivered, expectedReviewId = "" }) {
 		retry: false
 	});
 	const publishMut = useMutation({
-		mutationFn: (event) => sourceApi.submitPullRequestReview(url, data?.reviewId || "", event, data?.contentDigest || ""),
-		onSuccess: (_r, event) => {
-			setDone(event);
-			qc.invalidateQueries({ queryKey: ["code-review-sage-draft", url] });
-			qc.invalidateQueries({ queryKey: ["pull-request-source", url] });
+		mutationKey: ["code-review-sage-publish", url],
+		mutationFn: (v) => sourceApi.submitPullRequestReview(v.url, v.reviewId, v.event, v.contentDigest),
+		onSuccess: (_r, v) => {
+			qc.invalidateQueries({ queryKey: ["code-review-sage-draft", v.url] });
+			qc.invalidateQueries({ queryKey: ["pull-request-source", v.url] });
 		}
 	});
+	useIsMutating({ mutationKey: ["code-review-sage-publish"] });
+	const publishing = qc.isMutating({ mutationKey: ["code-review-sage-publish", url] }) > 0;
+	const resetPublish = publishMut.reset;
 	useEffect(() => {
 		setDone(null);
 		setConfirming(null);
-	}, [url, expectedReviewId]);
+		resetPublish();
+	}, [
+		url,
+		expectedReviewId,
+		resetPublish
+	]);
 	if (isLoading) return null;
 	const err = (publishMut.isError ? pullRequestErrorDetails(publishMut.error) : null)?.message ?? "";
 	const supersededDraft = draftDelivered && !!data && (!expectedReviewId || data.reviewId !== expectedReviewId);
@@ -5006,9 +5014,14 @@ function DraftReviewActions({ url, draftDelivered, expectedReviewId = "" }) {
 							onClick: () => {
 								const ev = confirming;
 								setConfirming(null);
-								publishMut.mutate(ev);
+								publishMut.mutate({
+									url,
+									reviewId: data?.reviewId || "",
+									contentDigest: data?.contentDigest || "",
+									event: ev
+								}, { onSuccess: () => setDone(ev) });
 							},
-							disabled: publishMut.isPending,
+							disabled: publishing,
 							className: "text-xs px-2.5 py-1.5 rounded-md border border-danger text-danger hover:text-danger-text hover:bg-danger-subtle disabled:opacity-30 cursor-pointer bg-transparent",
 							children: i18nT(PUBLISH_LABEL_KEY[confirming])
 						}),
@@ -5023,10 +5036,10 @@ function DraftReviewActions({ url, draftDelivered, expectedReviewId = "" }) {
 						})
 					] }) : PUBLISH_EVENTS.map((ev) => ev === "APPROVE" && approveWithheld ? null : /* @__PURE__ */ jsx("button", {
 						onClick: () => setConfirming(ev),
-						disabled: publishMut.isPending,
+						disabled: publishing,
 						className: "text-xs px-2.5 py-1.5 rounded-md border border-border text-muted hover:text-text hover:border-border-strong disabled:opacity-30 cursor-pointer bg-transparent",
 						children: i18nT(PUBLISH_LABEL_KEY[ev])
-					}, ev)), publishMut.isPending && /* @__PURE__ */ jsx("span", {
+					}, ev)), publishing && /* @__PURE__ */ jsx("span", {
 						className: "text-muted text-[11px]",
 						children: i18nT("apps.codeReviewSage.components.draftReviewActions.publishing")
 					})]

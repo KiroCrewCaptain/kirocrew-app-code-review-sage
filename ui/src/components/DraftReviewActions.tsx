@@ -9,7 +9,7 @@
 // Both calls are the dashboard's own (`/api/source/pull-request/pending-review`
 // and `/submit-review`), children of the declared `/api/source/pull-request`,
 // sent through the host's scoped client with the dashboard client's bodies.
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Send } from 'lucide-react'
 import { useEffect, useState } from 'react'
 
@@ -21,6 +21,7 @@ import { focusOnMount } from '../host/focusOnMount'
 
 const PUBLISH_EVENTS = ['COMMENT', 'REQUEST_CHANGES', 'APPROVE'] as const
 type PublishEvent = (typeof PUBLISH_EVENTS)[number]
+type PublishVars = { url: string; reviewId: string; contentDigest: string; event: PublishEvent }
 
 const PUBLISH_LABEL_KEY: Record<PublishEvent, string> = {
   COMMENT: 'apps.codeReviewSage.components.draftReviewActions.submit_as_comment',
@@ -63,26 +64,43 @@ export default function DraftReviewActions(
   })
 
   const publishMut = useMutation({
+    // Keyed by pull request so `publishing` below can find a publish still in flight
+    // for the pull request on screen, including one this bar's observer let go of.
+    mutationKey: ['code-review-sage-publish', url],
     // The digest binds the publish to the CONTENT that was rendered, not just the
     // review id: GitHub lets a draft's body and comments change under the same id,
     // so the id alone cannot prove this is the draft the user read.
-    mutationFn: (event: PublishEvent) =>
-      sourceApi.submitPullRequestReview(url, data?.reviewId || '', event, data?.contentDigest || ''),
-    onSuccess: (_r, event) => {
-      setDone(event)
+    //
+    // The target travels in the variables, not the closure: this bar is not keyed by
+    // pull request, and a pending mutation takes the options of the latest render, so
+    // a closure would point a late reply's refresh at the pull request now on screen.
+    mutationFn: (v: PublishVars) =>
+      sourceApi.submitPullRequestReview(v.url, v.reviewId, v.event, v.contentDigest),
+    onSuccess: (_r, v) => {
       // The pending review is gone and the PR now carries a submitted review:
       // drop both cached reads so the panel and this bar reflect the new state.
-      qc.invalidateQueries({ queryKey: ['code-review-sage-draft', url] })
-      qc.invalidateQueries({ queryKey: ['pull-request-source', url] })
+      qc.invalidateQueries({ queryKey: ['code-review-sage-draft', v.url] })
+      qc.invalidateQueries({ queryKey: ['pull-request-source', v.url] })
     },
   })
+  // Pending for THIS pull request, whichever render started it: after a switch away
+  // and back, the observer no longer holds that publish, but a second verdict must
+  // still wait for it. The hook subscribes with a filter that never changes (it reads a
+  // changed filter only at the next cache event, so a per-url filter would show the
+  // previous pull request's state right after a switch); the count is read per render.
+  useIsMutating({ mutationKey: ['code-review-sage-publish'] })
+  const publishing = qc.isMutating({ mutationKey: ['code-review-sage-publish', url] }) > 0
 
   // Reset BOTH the outcome and any armed verdict when the pull request changes. An armed
   // confirmation is bound to the PR that was on screen when it was armed; carrying it
   // across a selection change means the second click publishes an irreversible verdict on
   // a pull request the reader never looked at. The same holds when this run posts again:
   // the new draft replaces the old one under the same pull request, and the bar re-reads it.
-  useEffect(() => { setDone(null); setConfirming(null) }, [url, expectedReviewId])
+  // The publish observer is reset too, so a publish still in flight does not land its
+  // outcome (done, the failure notice) on the pull request now on screen. Its cache
+  // refresh still runs; only the per-call `done` below is tied to the observer.
+  const resetPublish = publishMut.reset
+  useEffect(() => { setDone(null); setConfirming(null); resetPublish() }, [url, expectedReviewId, resetPublish])
 
   if (isLoading) return null
   // Only the PUBLISH failure belongs here. A failed READ is reported by the error
@@ -225,8 +243,15 @@ export default function DraftReviewActions(
                   // re-render (a refetch) does not pull focus back off Cancel.
                   ref={focusOnMount}
                   onKeyDown={e => { if (e.key === 'Escape') setConfirming(null) }}
-                  onClick={() => { const ev = confirming; setConfirming(null); publishMut.mutate(ev) }}
-                  disabled={publishMut.isPending}
+                  onClick={() => {
+                    const ev = confirming
+                    setConfirming(null)
+                    publishMut.mutate(
+                      { url, reviewId: data?.reviewId || '', contentDigest: data?.contentDigest || '', event: ev },
+                      { onSuccess: () => setDone(ev) },
+                    )
+                  }}
+                  disabled={publishing}
                   className="text-xs px-2.5 py-1.5 rounded-md border border-danger text-danger hover:text-danger-text hover:bg-danger-subtle disabled:opacity-30 cursor-pointer bg-transparent"
                 >
                   {i18nT(PUBLISH_LABEL_KEY[confirming])}
@@ -245,14 +270,14 @@ export default function DraftReviewActions(
               <button
                 key={ev}
                 onClick={() => setConfirming(ev)}
-                disabled={publishMut.isPending}
+                disabled={publishing}
                 className="text-xs px-2.5 py-1.5 rounded-md border border-border text-muted hover:text-text hover:border-border-strong disabled:opacity-30 cursor-pointer bg-transparent"
               >
                 {i18nT(PUBLISH_LABEL_KEY[ev])}
               </button>
               )
             ))}
-            {publishMut.isPending && (
+            {publishing && (
               <span className="text-muted text-[11px]">
                 {i18nT('apps.codeReviewSage.components.draftReviewActions.publishing')}
               </span>
