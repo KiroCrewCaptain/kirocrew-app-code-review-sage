@@ -6014,6 +6014,7 @@ function ReportSkeleton() {
 function DetailHeader({ run }) {
 	const { startReview } = useSage();
 	const { label, more } = runIdentity(run.repo, run.changes);
+	const retryRefused = !!startReview.error && !!failureReason(run) && startReview.variables?.join("\n") === run.changes.join("\n");
 	return /* @__PURE__ */ jsxs("header", {
 		className: "px-4 md:px-6 pt-5 pb-4 border-b border-border flex-shrink-0",
 		children: [
@@ -6062,13 +6063,18 @@ function DetailHeader({ run }) {
 					})]
 				})
 			}),
-			/* @__PURE__ */ jsx("div", {
+			/* @__PURE__ */ jsxs("div", {
 				className: "mt-3",
-				children: /* @__PURE__ */ jsx(FailureNotice, {
+				children: [/* @__PURE__ */ jsx(FailureNotice, {
 					run,
 					onRetry: () => startReview.mutate(run.changes),
 					retrying: startReview.isPending
-				})
+				}), retryRefused && /* @__PURE__ */ jsx(ErrorNotice, {
+					message: startReview.error.message,
+					variant: "inline",
+					askAgent: true,
+					className: "mt-2"
+				})]
 			}),
 			!!run.skipped_inflight && /* @__PURE__ */ jsx("div", {
 				className: "mt-3 text-[12px] text-muted leading-[1.5]",

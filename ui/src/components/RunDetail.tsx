@@ -5,7 +5,7 @@
 import { AlertTriangle, ScanSearch } from 'lucide-react'
 
 import { useSage } from '../context'
-import { effectiveRunStatus, relativeAge, typicalRunMs } from '../lib/format'
+import { effectiveRunStatus, failureReason, relativeAge, typicalRunMs } from '../lib/format'
 import { runIdentity } from '../lib/format'
 import type { Run } from '../lib/types'
 import EmptyState from './EmptyState'
@@ -39,6 +39,10 @@ function ReportSkeleton() {
 function DetailHeader({ run }: { run: Run }) {
   const { startReview } = useSage()
   const { label, more } = runIdentity(run.repo, run.changes)
+  // `startReview` is shared by the whole page, so its refusal belongs here only
+  // when it refused this failed run's own retry, not a start made elsewhere.
+  const retryRefused = !!startReview.error && !!failureReason(run)
+    && startReview.variables?.join('\n') === run.changes.join('\n')
   return (
     <header className="px-4 md:px-6 pt-5 pb-4 border-b border-border flex-shrink-0">
       <div className="flex items-start gap-3">
@@ -82,6 +86,9 @@ function DetailHeader({ run }: { run: Run }) {
           onRetry={() => startReview.mutate(run.changes)}
           retrying={startReview.isPending}
         />
+        {retryRefused && (
+          <ErrorNotice message={(startReview.error as Error).message} variant="inline" askAgent className="mt-2" />
+        )}
       </div>
       {!!run.skipped_inflight && (
         <div className="mt-3 text-[12px] text-muted leading-[1.5]">
