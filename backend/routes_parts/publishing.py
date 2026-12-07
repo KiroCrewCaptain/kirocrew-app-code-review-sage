@@ -20,6 +20,7 @@ if TYPE_CHECKING:
         _LOCK,
         _RUN_LOCK,
         _RUNS,
+        _POST_TASK_PREFIX,
         _TASKS,
         _find_run,
         _now,
@@ -48,13 +49,14 @@ async def _post_comments_bg(
     change_id: str = "",
     keys: list[str] | None = None,
     groups: dict[str, list[str] | None] | None = None,
-) -> None:
+) -> dict:
     """Publish a finished run's recorded findings to its pull request(s).
 
     The poster is this app's own code (``review_driver.post_recorded``): it posts
     the Python-redacted envelope VERBATIM through the gateway-run ``gh``
     (``ctx.github_cli``), which is what keeps LLM free-text out of the pull request.
-    Nothing here composes comment text.
+    Nothing here composes comment text. Returns the run record, the outcome a later
+    copy of this module takes up after an update (``_follow_adopted``).
     """
     try:
         results_out = []
@@ -137,6 +139,7 @@ async def _post_comments_bg(
         # the change stays unreviewable until the gateway restarts.
         async with _RUN_LOCK:
             _release_claims(run)
+    return run
 
 
 async def _notify_posted(run: dict, posted: int, failed: bool) -> None:
@@ -287,7 +290,9 @@ async def _handle_run_post(request: web.Request) -> web.Response:
     # Keep a strong ref like the review path does, so the poster cannot be
     # garbage-collected mid-flight and leave `posting` set with nothing to clear
     # it — which would 409 every later post and refuse delete for this run.
-    task = asyncio.create_task(_post_comments_bg(run_id, run, change_id, keys, groups))
+    task = asyncio.create_task(
+        _post_comments_bg(run_id, run, change_id, keys, groups), name=_POST_TASK_PREFIX + run_id
+    )
     _TASKS.add(task)
     task.add_done_callback(_TASKS.discard)
     return web.json_response(

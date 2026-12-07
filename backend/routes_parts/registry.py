@@ -18,12 +18,17 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ..routes import (
+        _ADOPTED,
         _INFLIGHT,
         _LOCK,
+        _POST_TASK_PREFIX,
         _PROGRESS_LOCK,
+        _REVIEW_TASK_PREFIX,
+        _RUN_LOCK,
         _RUNS,
         _RUNS_MAX,
         _STAGE_OWNER,
+        _TASKS,
         atomic_write,
         logger,
         results,
@@ -118,6 +123,10 @@ def _load_runs() -> None:
     ``posted_keys`` is only written on delivery evidence, so whatever actually
     landed stays recorded and ``_pending_comment_count`` offers exactly the
     remainder on the next post.
+
+    An app update or Disable then Enable is not a restart: the earlier copy of this
+    module unloads, but its review or post task is still running on this loop. Such
+    a run stays live here (``_adopt_live_run``) and is settled once that task ends.
     """
     global _RUNS
     try:
@@ -130,19 +139,112 @@ def _load_runs() -> None:
         for r in data:
             if not isinstance(r, dict):
                 continue
-            if r.get("status") == "running":
-                r["status"] = "interrupted"
-                r["error"] = "Interrupted by a gateway restart — re-run the review."
-                r.setdefault("finished_at", _now())
-            if r.get("posting"):
-                r["posting"] = False
-                r["post_error"] = (
-                    "Posting was interrupted by a gateway restart — comments already "
-                    "delivered are marked as sent; post again to send the rest."
-                )
-        _RUNS = data[:_RUNS_MAX]
+            run_id = str(r.get("run_id") or "")
+            reviewing = r.get("status") == "running"
+            live = None
+            if reviewing:
+                live = _live_task_named(_REVIEW_TASK_PREFIX + run_id)
+            elif r.get("posting"):
+                live = _live_task_named(_POST_TASK_PREFIX + run_id)
+            if live is not None:
+                _adopt_live_run(r, live, reviewing=reviewing)
+            else:
+                _settle_cut_off(r)
+        # Retention as ``_record`` applies it: a live run is kept past the cap.
+        _RUNS = data[:_RUNS_MAX] + [
+            r for r in data[_RUNS_MAX:] if isinstance(r, dict) and _is_live(r)
+        ]
     except Exception:  # pragma: no cover - defensive
         logger.warning("failed to load runs.json", exc_info=True)
+
+
+def _settle_cut_off(r: dict) -> None:
+    """Mark a run whose review or post has nothing behind it any more."""
+    if r.get("status") == "running":
+        r["status"] = "interrupted"
+        r["error"] = "Interrupted by a gateway restart — re-run the review."
+        r.setdefault("finished_at", _now())
+    if r.get("posting"):
+        r["posting"] = False
+        r["post_error"] = (
+            "Posting was interrupted by a gateway restart — comments already "
+            "delivered are marked as sent; post again to send the rest."
+        )
+
+
+def _live_task_named(name: str) -> asyncio.Task | None:  # type: ignore[type-arg]
+    """The unfinished task of this loop with *name*, or None (and None off the loop)."""
+    try:
+        tasks = asyncio.all_tasks()
+    except RuntimeError:
+        return None
+    return next((t for t in tasks if t.get_name() == name and not t.done()), None)
+
+
+def _adopt_live_run(
+    r: dict, earlier: asyncio.Task, *, reviewing: bool  # type: ignore[type-arg]
+) -> None:
+    """Keep a run an earlier copy of this module still drives live in this copy.
+
+    Its pull requests are claimed here under its run id, so neither a second review
+    nor a post of them is admitted beside it, and ``_follow_adopted`` takes up its
+    outcome when its task ends. Called from ``_load_runs`` on the gateway's loop.
+    """
+    run_id = str(r.get("run_id") or "")
+    for url in r.get("changes") or []:
+        # The keys ``_claim_changes_under_lock`` claims, and the post path's stage key.
+        skey = _stage_key(review_driver.change_id_for(url))
+        _INFLIGHT[skey] = run_id
+        if reviewing:
+            rkey = review_driver.reviewed_key_for(url)
+            _INFLIGHT[rkey] = run_id
+            _STAGE_OWNER[skey] = rkey
+    watcher = asyncio.get_running_loop().create_task(
+        _follow_adopted(run_id, earlier, reviewing=reviewing)
+    )
+    _ADOPTED[watcher] = reviewing
+    _TASKS.add(watcher)
+    watcher.add_done_callback(lambda t: _ADOPTED.pop(t, None))
+    watcher.add_done_callback(_TASKS.discard)
+
+
+#: The fields a post task writes. A post runs on a finished run that this copy can
+#: still change (archiving sets ``report_slug``), so only these are taken from it.
+_POST_OUTCOME_KEYS = (
+    "posting",
+    "posted_keys",
+    "posted_review_ids",
+    "posted_at",
+    "posted_comments",
+    "post_error",
+    "summary",
+)
+
+
+async def _follow_adopted(
+    run_id: str, earlier: asyncio.Task, *, reviewing: bool  # type: ignore[type-arg]
+) -> None:
+    """Wait for an earlier copy's run to end, then take up its outcome.
+
+    The outcome is the run record the task returns, not the one it saved: this copy
+    can save its own registry, with the run still "running", after that save.
+    """
+    await asyncio.wait({earlier})
+    outcome = None
+    if not earlier.cancelled() and earlier.exception() is None:
+        outcome = earlier.result()
+    async with _RUN_LOCK:
+        _release_claims({"run_id": run_id})
+    async with _LOCK:
+        run = _find_run(run_id)
+        if run is not None:
+            if isinstance(outcome, dict):
+                if not reviewing:
+                    outcome = {k: outcome[k] for k in _POST_OUTCOME_KEYS if k in outcome}
+                run.update(outcome)
+            _settle_cut_off(run)
+        # Also repairs the file: the earlier copy saved ITS registry over it.
+        await _save_runs()
 
 
 def _is_live(run: dict) -> bool:

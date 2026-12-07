@@ -128,6 +128,7 @@ _PROCESS_STATE = frozenset(
         "_CANCELLED",
         "_PROGRESS_LOCK",
         "_TASKS",
+        "_ADOPTED",
         "_CONSOLIDATING",
         "_CONSOLIDATE_STATE",
         "_SWEEPER",
