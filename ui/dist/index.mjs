@@ -1712,6 +1712,10 @@ function SageProvider({ children, initialRunId }) {
 		report: reportQuery.data ?? null,
 		reportLoading: reportQuery.isLoading,
 		reportError: reportQuery.error ?? null,
+		reportFetching: reportQuery.isFetching,
+		refreshReport: () => {
+			reportQuery.refetch();
+		},
 		cancelRun: (runId) => cancelMut.mutate(runId),
 		cancelling: cancelMut.isPending,
 		deleteRun: (runId) => deleteMut.mutate(runId),
@@ -5755,7 +5759,7 @@ function TabButton({ label, icon: Icon, active, badge, badgeTone = "muted", onCl
 	});
 }
 function PrReviewDetail({ pr }) {
-	const { prRun, report, reportLoading, reportError, startReview, cancelRun, cancelling, pool, archiveRun, archiving, archiveError, runs, postComments, postCommentGroups, dismissFinding, posting, postError, postingSelection } = useSage();
+	const { prRun, report, reportLoading, reportError, reportFetching, refreshReport, startReview, cancelRun, cancelling, pool, archiveRun, archiving, archiveError, runs, postComments, postCommentGroups, dismissFinding, posting, postError, postingSelection } = useSage();
 	const [tab, setTab] = useState("review");
 	const source = usePrSource(pr.url);
 	const running = prRun?.status === "running";
@@ -5812,10 +5816,15 @@ function PrReviewDetail({ pr }) {
 			icon: ScanSearch,
 			title: i18nT("apps.codeReviewSage.components.prReviewDetail.this_pull_request_has_not_been_reviewed_yet"),
 			hint: i18nT("apps.codeReviewSage.components.prReviewDetail.start_a_review_and_its_findings_appear_here_you")
-		}) : reportError ? /* @__PURE__ */ jsx(ErrorNotice, {
+		}) : reportError ? /* @__PURE__ */ jsxs("div", { children: [/* @__PURE__ */ jsx(ErrorNotice, {
 			message: reportError.message,
 			askAgent: true
-		}) : reportLoading ? /* @__PURE__ */ jsx(ReportSkeleton$1, {}) : scoped && scoped.rows.length > 0 ? /* @__PURE__ */ jsx(ReportView, {
+		}), /* @__PURE__ */ jsx("button", {
+			onClick: refreshReport,
+			disabled: reportFetching,
+			className: "text-xs px-2.5 py-1.5 mt-2 rounded-md border border-border text-muted hover:text-text hover:border-border-strong disabled:opacity-30 cursor-pointer bg-transparent",
+			children: i18nT("apps.codeReviewSage.components.draftReviewActions.try_again")
+		})] }) : reportLoading ? /* @__PURE__ */ jsx(ReportSkeleton$1, {}) : scoped && scoped.rows.length > 0 ? /* @__PURE__ */ jsx(ReportView, {
 			report: scoped,
 			actions: /* @__PURE__ */ jsx(PostCommentsButton, {
 				run: prRun,
@@ -6097,7 +6106,7 @@ function DetailHeader({ run }) {
 	});
 }
 function RunDetail({ run }) {
-	const { pool, cancelRun, cancelling, report, reportLoading, reportError, archiveRun, archiving, archiveError, runs, postComments, postCommentGroups, posting, postError, dismissFinding, postingSelection } = useSage();
+	const { pool, cancelRun, cancelling, report, reportLoading, reportError, reportFetching, refreshReport, archiveRun, archiving, archiveError, runs, postComments, postCommentGroups, posting, postError, dismissFinding, postingSelection } = useSage();
 	const running = run.status === "running";
 	const localKeys = postingSelection === void 0 ? [] : postingSelection?.keys ?? null;
 	const isPosting = (key) => {
@@ -6115,10 +6124,15 @@ function RunDetail({ run }) {
 				typicalMs: typicalRunMs(runs, run.changes.length),
 				onCancel: () => cancelRun(run.run_id),
 				cancelling: cancelling || !!run.cancel_requested_at
-			}), reportError ? /* @__PURE__ */ jsx(ErrorNotice, {
+			}), reportError ? /* @__PURE__ */ jsxs("div", { children: [/* @__PURE__ */ jsx(ErrorNotice, {
 				message: reportError.message,
 				askAgent: true
-			}) : reportLoading ? /* @__PURE__ */ jsx(ReportSkeleton, {}) : report?.ready ? /* @__PURE__ */ jsx(ReportView, {
+			}), /* @__PURE__ */ jsx("button", {
+				onClick: refreshReport,
+				disabled: reportFetching,
+				className: "text-xs px-2.5 py-1.5 mt-2 rounded-md border border-border text-muted hover:text-text hover:border-border-strong disabled:opacity-30 cursor-pointer bg-transparent",
+				children: i18nT("apps.codeReviewSage.components.draftReviewActions.try_again")
+			})] }) : reportLoading ? /* @__PURE__ */ jsx(ReportSkeleton, {}) : report?.ready ? /* @__PURE__ */ jsx(ReportView, {
 				report,
 				actions: /* @__PURE__ */ jsx(PostCommentsButton, {
 					run,
