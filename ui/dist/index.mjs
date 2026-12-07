@@ -3404,6 +3404,11 @@ function LearningRail() {
 		mutationFn: (name) => sageApi.deleteNamespace(name),
 		onSuccess: (_d, name) => {
 			invalidate();
+			qc.removeQueries({ queryKey: [
+				"code-review-sage",
+				"learnings",
+				name
+			] });
 			setConfirmDelete(null);
 			if (selectedNamespace === name) selectNamespace(null);
 		}
