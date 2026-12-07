@@ -108,7 +108,7 @@ function TabButton({
 
 export default function PrReviewDetail({ pr }: { pr: PrRef }) {
   const {
-    prRun, report, reportLoading, reportError,
+    prRun, report, reportLoading, reportError, reportFetching, refreshReport,
     startReview, cancelRun, cancelling, pool,
     archiveRun, archiving, archiveError, runs, postComments, postCommentGroups, dismissFinding,
     posting, postError, postingSelection,
@@ -192,7 +192,17 @@ export default function PrReviewDetail({ pr }: { pr: PrRef }) {
           hint={i18nT('apps.codeReviewSage.components.prReviewDetail.start_a_review_and_its_findings_appear_here_you')}
         />
       ) : reportError ? (
-        <ErrorNotice message={reportError.message} askAgent />
+        // The same Try again as RunDetail's failed report read.
+        <div>
+          <ErrorNotice message={reportError.message} askAgent />
+          <button
+            onClick={refreshReport}
+            disabled={reportFetching}
+            className="text-xs px-2.5 py-1.5 mt-2 rounded-md border border-border text-muted hover:text-text hover:border-border-strong disabled:opacity-30 cursor-pointer bg-transparent"
+          >
+            {i18nT('apps.codeReviewSage.components.draftReviewActions.try_again')}
+          </button>
+        </div>
       ) : reportLoading ? (
         <ReportSkeleton />
       ) : scoped && scoped.rows.length > 0 ? (
