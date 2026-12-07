@@ -100,7 +100,9 @@ function Turn({ turn }: { turn: ChatTurn }) {
           // is a wall of literal asterisks and backticks -- the same call
           // FindingCard makes for the review's own prose. MarkdownRenderer
           // sanitizes, so the model cannot inject markup through it.
-          : <MarkdownRenderer content={turn.text} />}
+          // softBreaks: an answer written one item per line keeps its lines, as
+          // the user's own turn above does.
+          : <MarkdownRenderer content={turn.text} softBreaks />}
       </div>
       {!mine && <Reasoning text={turn.thinking} />}
       {!mine && turn.tools.length > 0 && (
