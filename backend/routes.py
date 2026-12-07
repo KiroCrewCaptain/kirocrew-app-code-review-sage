@@ -106,6 +106,14 @@ _CANCELLED: set[str] = set()
 _PROGRESS_LOCK = threading.Lock()
 # Keep strong refs to background tasks so they aren't garbage-collected mid-flight.
 _TASKS: set[asyncio.Task] = set()  # type: ignore[type-arg]
+# An app update, or Disable then Enable, imports this module again in the same process,
+# while a review or a post the earlier copy started is still a task on the gateway's
+# loop. The task's name, the prefix plus the run id, is how this copy finds it
+# (``_load_runs``), and ``_ADOPTED`` maps this copy's watcher of each such run to
+# whether that run is a review (True) or a post (False).
+_REVIEW_TASK_PREFIX = "code-review-sage-review-"
+_POST_TASK_PREFIX = "code-review-sage-post-"
+_ADOPTED: dict[asyncio.Task, bool] = {}  # type: ignore[type-arg]
 
 
 async def require_owner_dashboard_request(request: web.Request, operation: str) -> Any:
@@ -151,9 +159,13 @@ from .routes_parts.publishing import (  # noqa: E402,F401
     _without_dismissed,
 )
 from .routes_parts.registry import (  # noqa: E402,F401
+    _POST_OUTCOME_KEYS,
+    _adopt_live_run,
     _claim_changes_under_lock,
     _find_run,
+    _follow_adopted,
     _is_live,
+    _live_task_named,
     _load_runs,
     _make_progress,
     _now,
@@ -162,6 +174,7 @@ from .routes_parts.registry import (  # noqa: E402,F401
     _release_claims,
     _runs_file,
     _save_runs,
+    _settle_cut_off,
     _stage_key,
     _write_runs,
 )
@@ -581,6 +594,19 @@ async def on_shutdown(ctx: Any) -> None:
             await task
         except (asyncio.CancelledError, Exception):  # noqa: BLE001 - a stopped sweeper
             pass
+    # The pool retired below refuses the next turn, so ask every running review to
+    # stop between changes, as the cancel route does. A turn already in flight runs
+    # to its end; the next copy of this module reports the run as running until then.
+    for run in _RUNS:
+        if run.get("status") == "running":
+            _CANCELLED.add(str(run.get("run_id") or ""))
+    # A run this copy adopted is adopted again by the next copy, by its task's name.
+    # Stop this copy's watchers, so a retired registry is never saved over the file.
+    watchers = list(_ADOPTED)
+    for watcher in watchers:
+        watcher.cancel()
+    if watchers:
+        await asyncio.wait(watchers)
     try:
         await review_pool.shutdown_pool()
     except Exception:  # pragma: no cover - defensive

@@ -17,8 +17,10 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from ..routes import (
+        _ADOPTED,
         _CANCELLED,
         _LOCK,
+        _REVIEW_TASK_PREFIX,
         _RUN_LOCK,
         _RUNS,
         _TASKS,
@@ -41,7 +43,7 @@ if TYPE_CHECKING:
     )
 
 
-async def _run_review_bg(run: dict, changes: list[str]) -> None:
+async def _run_review_bg(run: dict, changes: list[str]) -> dict:
     """Run the (blocking) driver in a worker thread; update the run record.
 
     The driver owns the whole lifecycle: work dir -> review task -> report ->
@@ -54,9 +56,17 @@ async def _run_review_bg(run: dict, changes: list[str]) -> None:
     at a time. The record comes back in the reviewer's bound response, never through
     a shared path, but the run registry, the reviewed-head index and the published
     report are shared, and one at a time keeps a run's claims and its report its
-    own. The cost is real: a second review waits for the first."""
+    own. The cost is real: a second review waits for the first.
+
+    Returns the run record, the outcome a later copy of this module takes up after an
+    update (``_follow_adopted``)."""
     run_id = str(run.get("run_id") or "")
     try:
+        adopted = [watcher for watcher, reviewing in _ADOPTED.items() if reviewing]
+        if adopted:
+            # A review an earlier copy of this module started before an update is
+            # still going: queue behind it as behind any run, with its claims settled.
+            await asyncio.wait(adopted)
         async with _RUN_LOCK:
             # Serialize the WHOLE run, not just the claim. The run registry, the
             # reviewed-head index and the published report are shared across runs, so
@@ -73,7 +83,7 @@ async def _run_review_bg(run: dict, changes: list[str]) -> None:
                     "note": "all PRs already reviewed or in flight " "in a concurrent run",
                 }
                 run["status"] = "done"
-                return
+                return run
             # Bridge the threaded driver to the async pool running on THIS (gateway)
             # event loop. The pool is a lazily-created process-wide singleton.
             loop = asyncio.get_running_loop()
@@ -172,6 +182,7 @@ async def _run_review_bg(run: dict, changes: list[str]) -> None:
         async with _LOCK:
             await _save_runs()
         await _notify_finished(run)
+    return run
 
 
 def _first_change_failure(summary: dict) -> tuple[str, str]:
@@ -311,7 +322,9 @@ async def _handle_review(request: web.Request) -> web.Response:
     }
     await _record(run)
 
-    task = asyncio.create_task(_run_review_bg(run, changes))
+    task = asyncio.create_task(
+        _run_review_bg(run, changes), name=_REVIEW_TASK_PREFIX + run["run_id"]
+    )
     _TASKS.add(task)
     task.add_done_callback(_TASKS.discard)
 
@@ -528,7 +541,9 @@ async def _handle_review_repo(request: web.Request) -> web.Response:
         "progress": {},
     }
     await _record(run)
-    task = asyncio.create_task(_run_review_bg(run, changes))
+    task = asyncio.create_task(
+        _run_review_bg(run, changes), name=_REVIEW_TASK_PREFIX + run["run_id"]
+    )
     _TASKS.add(task)
     task.add_done_callback(_TASKS.discard)
     return web.json_response(
