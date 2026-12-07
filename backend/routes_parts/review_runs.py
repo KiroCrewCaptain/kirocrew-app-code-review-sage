@@ -39,6 +39,7 @@ if TYPE_CHECKING:
         results,
         review_driver,
         review_pool,
+        store,
         web,
     )
 
@@ -398,14 +399,16 @@ def _record_reviewed(run: dict) -> None:
         logger.warning("code-review-sage: failed to update reviewed index", exc_info=True)
 
 
-async def _list_repo_prs(repo: str) -> tuple[str, list[dict]]:
+async def _list_repo_prs(repo: str, config: dict) -> tuple[str, list[dict]]:
     """Resolve host/owner/repo from a repo URL and enumerate its OPEN PRs (via
     `gh`). Returns ``("<owner>/<repo>", prs)`` (host-qualified for a GitHub
-    Enterprise host). Raises ValueError for a bad URL and RuntimeError for a
-    `gh` failure (mapped to 400/502 by the handlers)."""
+    Enterprise host). ``config`` is the request's ``store.read_config_quiet()``
+    snapshot, the host allowlist the repo URL and every PR row are checked
+    against. Raises ValueError for a bad URL and RuntimeError for a `gh` failure
+    (mapped to 400/502 by the handlers)."""
     # Raises on an unknown host or no owner/repo. Off the loop: a refused host can
-    # read config.json for the wording.
-    host, owner, name = await asyncio.to_thread(adapters.parse_repo_ref, repo)
+    # read the gateway's GitLab host list for the wording.
+    host, owner, name = await asyncio.to_thread(adapters.parse_repo_ref, repo, config=config)
     prs = await asyncio.to_thread(pipeline.list_open_prs, owner, name, host=host)
     slug = f"{owner}/{name}" if host == "github.com" else f"{host}/{owner}/{name}"
     return slug, prs
@@ -419,8 +422,10 @@ async def _handle_repo_prs(request: web.Request) -> web.Response:
         return web.json_response(
             {"code": "repo_required", "error": "missing ?repo=<github repo url>"}, status=400
         )
+    # One host-allowlist snapshot for the repo URL and every row, read off the loop.
+    config = await asyncio.to_thread(store.read_config_quiet)
     try:
-        slug, prs = await _list_repo_prs(repo)
+        slug, prs = await _list_repo_prs(repo, config)
     except (adapters.AdapterParseError, adapters.UnsupportedPlatform, ValueError) as e:
         return web.json_response(
             {"code": "invalid_repo_url", "error": f"invalid repo url: {e}"}, status=400
@@ -437,11 +442,11 @@ async def _handle_repo_prs(request: web.Request) -> web.Response:
     out = []
     for pr in prs:
         url = pr.get("url", "")
-        cid = review_driver.change_id_for(url)  # display / response field only
+        cid = review_driver.change_id_for(url, config=config)  # display / response field only
         # Read the dedup index with the SAME collision-free key it is written
         # under (reviewed_key_for), NOT the lossy change-id — otherwise every
         # reviewed PR reads back as "new" (read/write key mismatch).
-        rkey = review_driver.reviewed_key_for(url)
+        rkey = review_driver.reviewed_key_for(url, config=config)
         rec = index.get(rkey) or {}
         stored = rec.get("head_sha") or ""
         cur = pr.get("head_sha") or ""
@@ -481,8 +486,10 @@ async def _handle_review_repo(request: web.Request) -> web.Response:
         return web.json_response(
             {"code": "repo_required", "error": "missing 'repo' (a github repo url)"}, status=400
         )
+    # One host-allowlist snapshot for the repo URL and every row, read off the loop.
+    config = await asyncio.to_thread(store.read_config_quiet)
     try:
-        slug, prs = await _list_repo_prs(repo)
+        slug, prs = await _list_repo_prs(repo, config)
     except (adapters.AdapterParseError, adapters.UnsupportedPlatform, ValueError) as e:
         return web.json_response(
             {"code": "invalid_repo_url", "error": f"invalid repo url: {e}"}, status=400
@@ -507,7 +514,7 @@ async def _handle_review_repo(request: web.Request) -> web.Response:
         # sanitizes '-'->'_' and would let acme/service-api and acme/service_api
         # share one reviewed.json entry). head_shas is keyed the same way so
         # _record_reviewed round-trips against this index.
-        rkey = review_driver.reviewed_key_for(url)
+        rkey = review_driver.reviewed_key_for(url, config=config)
         cur = pr.get("head_sha") or ""
         if not force:
             rec = index.get(rkey) or {}
@@ -533,7 +540,7 @@ async def _handle_review_repo(request: web.Request) -> web.Response:
         "run_id": uuid.uuid4().hex[:12],
         "repo": slug,
         "changes": changes,
-        "change_ids": [review_driver.change_id_for(c) for c in changes],
+        "change_ids": [review_driver.change_id_for(c, config=config) for c in changes],
         "head_shas": head_shas,  # consumed by _record_reviewed on success
         "force": force,  # skip the under-lock re-dedup for a forced run
         "status": "running",

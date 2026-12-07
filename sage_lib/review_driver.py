@@ -217,30 +217,31 @@ def _resolve_concurrency(explicit: int | None = None) -> int:
     return max(1, review_pool.effective_max_concurrent())
 
 
-def _cid(link: str) -> str:
+def _cid(link: str, *, config: dict | None = None) -> str:
     """Derive the change id from a GitHub PR link — filesystem-safe. A PR URL ->
     ``GH-<owner>-<repo>-<n>`` (matching the id ``adapters.parse_github_payload``
     records, so the response and the driver's destination name the same change);
     otherwise a sanitized fallback (never a raw URL, which is not a valid
     filename)."""
     try:
-        host, owner, repo, number = pipeline.adapters.github_pr_ref(link)
+        host, owner, repo, number = pipeline.adapters.github_pr_ref(link, config=config)
         return pipeline.adapters.github_change_id(owner, repo, number, host=host)
     except pipeline.adapters.AdapterParseError:
         return results.safe_change_id(link)
 
 
-def change_id_for(link: str) -> str:
+def change_id_for(link: str, *, config: dict | None = None) -> str:
     """Public alias for the change-id derivation. The app backend uses this to
     store the SAME key the driver writes progress under on the run record, so the
     dashboard can align each row with its live phase (queued/gating/deep/done/failed)
     and render a human label. Keeping this in one place prevents the frontend from
     re-deriving the id (and drifting from the backend's sanitization, e.g. an owner
-    hyphen becoming an underscore)."""
-    return _cid(link)
+    hyphen becoming an underscore). ``config`` is a ``store.read_config_quiet()``
+    snapshot for a caller deriving many ids, read once instead of once per link."""
+    return _cid(link, config=config)
 
 
-def reviewed_key_for(link: str) -> str:
+def reviewed_key_for(link: str, *, config: dict | None = None) -> str:
     """Collision-free key for the durable reviewed-index (``reviewed.json``).
 
     Separate from ``change_id_for``: the change-id is also an on-disk filename and
@@ -249,9 +250,9 @@ def reviewed_key_for(link: str) -> str:
     on one dedup key and skip a requested review. The reviewed-index key never
     names a file, so it uses the lossless canonical identity instead. Falls back to
     the sanitized change-id for a non-PR link (defensive; repo-review only ever
-    feeds real PR URLs from ``list_open_prs``)."""
+    feeds real PR URLs from ``list_open_prs``). ``config`` as for ``change_id_for``."""
     try:
-        host, owner, repo, number = pipeline.adapters.github_pr_ref(link)
+        host, owner, repo, number = pipeline.adapters.github_pr_ref(link, config=config)
         return pipeline.adapters.github_review_key(owner, repo, number, host=host)
     except pipeline.adapters.AdapterParseError:
         return results.safe_change_id(link)
