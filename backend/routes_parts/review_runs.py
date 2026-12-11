@@ -32,6 +32,7 @@ if TYPE_CHECKING:
         _release_claims,
         _save_runs,
         adapters,
+        discovery,
         gateway_api,
         logger,
         pipeline,
@@ -425,6 +426,8 @@ async def _handle_repo_prs(request: web.Request) -> web.Response:
         return web.json_response(
             {"code": "invalid_repo_url", "error": f"invalid repo url: {e}"}, status=400
         )
+    except discovery.HostTooOld as e:
+        return web.json_response({"code": "kirocrew_version_too_old", "error": str(e)}, status=503)
     except Exception as e:  # gh not authed / network / repo not found
         logger.warning("repo PR list failed: %s", e, exc_info=True)
         # The provider's text can carry repo paths and token hints, so it is logged
@@ -487,6 +490,8 @@ async def _handle_review_repo(request: web.Request) -> web.Response:
         return web.json_response(
             {"code": "invalid_repo_url", "error": f"invalid repo url: {e}"}, status=400
         )
+    except discovery.HostTooOld as e:
+        return web.json_response({"code": "kirocrew_version_too_old", "error": str(e)}, status=503)
     except Exception as e:
         logger.warning("repo review-repo failed: %s", e, exc_info=True)
         # Same treatment as the PR-list path: log the provider text, return only a code.
