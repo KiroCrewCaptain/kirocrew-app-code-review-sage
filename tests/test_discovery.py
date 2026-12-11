@@ -245,9 +245,10 @@ class TestGatewayRefusalsAndErrors(unittest.TestCase):
         _host.bind(make_ctx(
             store.crew_home(), github_cli=cli, sdk_level=_host.REQUIRED_SDK_LEVEL - 1
         ))
-        with self.assertRaises(discovery.GhSetupError):
+        with self.assertRaises(discovery.HostTooOld) as raised:
             _reviews(host="github.com")
         self.assertEqual(cli.calls, [])
+        self.assertIn(f"Kiro Crew {_host.MIN_KIRO_CREW_RELEASE} or later", str(raised.exception))
 
 
 class TestPendingReviewWrites(unittest.TestCase):
