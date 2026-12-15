@@ -5270,7 +5270,10 @@ function Turn({ turn }) {
 				children: mine ? /* @__PURE__ */ jsx("div", {
 					className: "whitespace-pre-wrap",
 					children: turn.text
-				}) : /* @__PURE__ */ jsx(MarkdownRenderer, { content: turn.text })
+				}) : /* @__PURE__ */ jsx(MarkdownRenderer, {
+					content: turn.text,
+					softBreaks: true
+				})
 			}),
 			!mine && /* @__PURE__ */ jsx(Reasoning, { text: turn.thinking }),
 			!mine && turn.tools.length > 0 && /* @__PURE__ */ jsx("div", {
