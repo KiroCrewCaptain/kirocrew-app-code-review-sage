@@ -250,11 +250,11 @@ every place this copy differs from the built-in and why.
 
 ### What it needs from Kiro Crew
 
-Kiro Crew 0.13.0 or later installs it (`minKiroCrewVersion`), and a review needs
-App Kit level 44: every host surface it uses is public. The context its hooks are
-handed gives it the owner gate (`ctx.require_owner`), the security event log
-(`ctx.audit`), the reviewer's unattended pooled turns and the learning merge's
-one-shot turn (`ctx.turns`, `permissions.agentTurns` and `permissions.unattended`),
+Kiro Crew 0.15.0 or later installs it (`minKiroCrewVersion`): it is the first
+stable release with App Kit level 44, which a review needs, and every host
+surface it uses is public. The context its hooks are handed gives it the owner gate
+(`ctx.require_owner`), the security event log (`ctx.audit`), the reviewer's
+unattended pooled turns and the learning merge's one-shot turn (`ctx.turns`, `permissions.agentTurns` and `permissions.unattended`),
 the gateway-run `gh` (`ctx.github_cli`, `permissions.githubCli`), the follow-up
 chat (`ctx.chat_launch`, `permissions.chatLaunch`), the dashboard's model list
 (`ctx.model_list`), and its own token for the report archive

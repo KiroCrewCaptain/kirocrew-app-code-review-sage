@@ -81,6 +81,14 @@ class GhSetupError(GhError):
     instead of an error toast."""
 
 
+class HostTooOld(GhSetupError):
+    """This Kiro Crew is below the App Kit level the gateway-run ``gh`` needs.
+
+    Its text is this app's own (:func:`_host.too_old_message`), never a provider's,
+    so a route may return it to the page.
+    """
+
+
 #: The host a ``gh`` call reaches when it names none: the gateway pins it, never
 #: the default ``gh`` would pick from its own login or an ambient ``GH_HOST``.
 DEFAULT_GH_HOST = _PUBLIC_GITHUB_HOST
@@ -110,6 +118,9 @@ def default_gh_host() -> str:
 
 def _github_cli():
     """The bound context's ``ctx.github_cli``; :class:`GhSetupError` without one."""
+    ctx = _host.bound()
+    if ctx is not None and _host.sdk_level(ctx) < _host.REQUIRED_SDK_LEVEL:
+        raise HostTooOld(_host.too_old_message())
     cli = _host.seam("github_cli")
     if not callable(getattr(cli, "run", None)):
         raise GhSetupError(

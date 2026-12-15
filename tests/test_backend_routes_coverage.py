@@ -539,6 +539,25 @@ class TestRepoPrsHandler(_RepoHandlerBase):
         self.assertFalse(pr["reviewed"])
         self.assertTrue(pr["reviewed_stale"])
 
+    async def test_a_kiro_crew_below_the_app_kit_level_is_named_not_502(self):
+        # 0.14.x reports App Kit level 20 and has no ctx.github_cli: the page says
+        # which Kiro Crew this app needs instead of "upstream service error".
+        lib_host.bind(make_ctx(Path(self.tmp), sdk_level=20))
+        for handler, req in (
+            (self.mod._handle_repo_prs,
+             _Req(query={"repo": "https://github.com/acme/repo"})),
+            (self.mod._handle_review_repo,
+             _Req(method="POST", body={"repo": "https://github.com/acme/repo"})),
+        ):
+            with self.subTest(handler=handler.__name__):
+                resp = await handler(req)
+                self.assertEqual(resp.status, 503)
+                payload = _body(resp)
+                self.assertEqual(payload["code"], "kirocrew_version_too_old")
+                self.assertIn(f"Kiro Crew {lib_host.MIN_KIRO_CREW_RELEASE} or later",
+                              payload["error"])
+                self.assertIn("App Kit level 20", payload["error"])
+
 
 # ── repo discovery: POST review-repo ──
 

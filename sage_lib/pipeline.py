@@ -138,6 +138,8 @@ def list_open_prs(owner: str, repo: str, *, host: str = "github.com",
         # The gateway runs it: trusted binary, minimal env, the person's login that
         # never reaches this app, SEL audit on success/failure/timeout.
         proc = discovery._run_gh(argv, timeout=timeout)
+    except discovery.HostTooOld:
+        raise
     except discovery.GhError as e:
         raise RuntimeError(str(e)) from e
     except FileNotFoundError as e:

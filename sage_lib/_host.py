@@ -51,6 +51,20 @@ SDK = "kiro_crew.apps.backend_sdk"
 #: the pinned walk 14, and the rest of the SDK 7).
 REQUIRED_SDK_LEVEL = 44
 
+#: The first stable Kiro Crew release at :data:`REQUIRED_SDK_LEVEL` or above (0.14.x ships
+#: level 20, 0.15.0 level 59). ``app.json``'s ``minKiroCrewVersion`` names it, so a
+#: registry install or update on an older Kiro Crew is refused.
+MIN_KIRO_CREW_RELEASE = "0.15.0"
+
+
+def too_old_message() -> str:
+    """What a person reads when the bound Kiro Crew is below :data:`REQUIRED_SDK_LEVEL`."""
+    return (
+        f"This Code Review Sage needs Kiro Crew {MIN_KIRO_CREW_RELEASE} or later "
+        f"(App Kit level {REQUIRED_SDK_LEVEL}); this Kiro Crew has App Kit level "
+        f"{sdk_level(bound())}. Update Kiro Crew, then restart its gateway."
+    )
+
 
 def _int_level(value: object) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) else 0

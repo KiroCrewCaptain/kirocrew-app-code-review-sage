@@ -122,6 +122,17 @@ _STATIC_IMPORT = re.compile(
 _REVIEWER = "code-review-sage-reviewer"
 
 
+#: Each Kiro Crew release line's first release and the App Kit level it ships
+#: (``APP_SDK_LEVEL`` in ``kiro_crew/apps/app_sdk_level.py`` at that tag), oldest first.
+#: shortcut: one row per release line, hand-kept; add the next line's row when the
+#: level this app needs passes the last level listed.
+_RELEASE_SDK_LEVELS: tuple[tuple[str, int], ...] = (
+    ("0.13.0", 9),
+    ("0.14.0", 20),
+    ("0.15.0", 59),
+)
+
+
 def _manifest() -> dict:
     return json.loads((APP_ROOT / "app.json").read_text(encoding="utf-8"))
 
@@ -195,7 +206,24 @@ class TestTheBundle(unittest.TestCase):
 
 class TestTheManifest(unittest.TestCase):
     def test_declares_the_first_kiro_crew_with_the_seams(self) -> None:
-        self.assertRegex(_manifest().get("minKiroCrewVersion", ""), r"^\d+\.\d+\.\d+$")
+        minimum = _manifest().get("minKiroCrewVersion", "")
+        self.assertRegex(minimum, r"^\d+\.\d+\.\d+$")
+        # The gateway compares only this release number, never the App Kit level, so
+        # it must name the first stable release whose level the code needs: below it
+        # the install and the registry update are refused instead of serving a broken
+        # app. The gateway drops a pre-release suffix (0.15.0-rc.1 reads as 0.15.0),
+        # so no minimum can exclude an early release candidate.
+        from code_review_sage.sage_lib import _host
+
+        needed = _host.REQUIRED_SDK_LEVEL
+        first = next(
+            (release for release, level in _RELEASE_SDK_LEVELS if level >= needed), None
+        )
+        self.assertIsNotNone(
+            first, f"no release in _RELEASE_SDK_LEVELS ships App Kit level {needed}: add it"
+        )
+        self.assertEqual(minimum, first)
+        self.assertEqual(_host.MIN_KIRO_CREW_RELEASE, first)
 
     def test_what_adoption_compares_is_the_builtins(self) -> None:
         manifest, builtin = _manifest(), _builtin()
