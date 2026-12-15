@@ -150,6 +150,7 @@ def _persist_worker_response(
     root: Path | None,
     run_id: str | None,
     base_record: dict | None = None,
+    prepared: dict | None = None,
 ) -> tuple[dict | None, str]:
     """Validate a bound worker envelope, publish its record, and return it.
 
@@ -188,8 +189,32 @@ def _persist_worker_response(
     record = envelope.get("record")
     if not isinstance(record, dict):
         return None, "worker response record must be an object"
-    if record.get("change_id") != change_id:
-        return None, "worker response record names a different change"
+    # The envelope already proved this response for this change (capability and
+    # envelope change_id match), so bind the record to the driver-issued id
+    # instead of trusting the model to repeat it inside the record.
+    record["change_id"] = change_id
+    # Fixed constants of the result contract: fill them when the worker left
+    # them out, and lift a blast_radius it nested inside phase1.
+    record.setdefault("schema", "code-review-sage-result")
+    record.setdefault("version", 1)
+    record.setdefault("platform", "github")
+    _p1 = record.get("phase1")
+    if isinstance(_p1, dict) and isinstance(_p1.get("blast_radius"), dict):
+        record.setdefault("blast_radius", _p1.pop("blast_radius"))
+    # The change's identity (url, title, revision, ...) is known to the driver
+    # from its own fetch: take it from there, never from the worker. The UI
+    # scopes a PR's findings by `url`, so a record without it shows no finding.
+    target = (prepared or {}).get("target") or {}
+    if isinstance(target, dict):
+        for key in ("platform", "repo_identity", "url", "title", "revision",
+                    "target_branch", "is_fix"):
+            if key in target:
+                record[key] = target[key]
+    br = (prepared or {}).get("blast_radius")
+    if isinstance(br, dict) and not isinstance(record.get("blast_radius"), dict):
+        record["blast_radius"] = br
+    if isinstance(_p1, dict) and not isinstance(_p1.get("blast_radius", ""), str):
+        _p1.pop("blast_radius", None)
     errors = results.validate_result(record)
     if errors:
         # The validator interpolates the record's own key names (phase1.<k>,
