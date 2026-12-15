@@ -148,6 +148,10 @@ async def _handle_namespaces(request: web.Request) -> web.Response:
                 return res
 
             res = await asyncio.to_thread(_delete_then_prune)
+            if res.get("ok"):
+                # The last merge outcome belongs to the namespace just removed; a
+                # namespace created again under this name has not consolidated.
+                _CONSOLIDATE_STATE.pop(name, None)
         await _audit("delete_namespace", bool(res.get("ok")))  # destructive rmtree
         return web.json_response(res, status=200 if res.get("ok") else 400)
     return web.json_response(

@@ -71,6 +71,9 @@ export default function LearningRail() {
     mutationFn: (name: string) => sageApi.deleteNamespace(name),
     onSuccess: (_d, name) => {
       invalidate()
+      // A namespace created again under this name starts empty, so its cached
+      // learnings read must not be shown for it.
+      qc.removeQueries({ queryKey: ['code-review-sage', 'learnings', name] })
       setConfirmDelete(null)
       // Selecting a namespace that no longer exists would leave the detail pane
       // fetching a deleted path.
