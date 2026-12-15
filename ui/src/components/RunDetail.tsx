@@ -104,6 +104,7 @@ function DetailHeader({ run }: { run: Run }) {
 export default function RunDetail({ run }: { run: Run }) {
   const {
     pool, cancelRun, cancelling, report, reportLoading, reportError,
+    reportFetching, refreshReport,
     archiveRun, archiving, archiveError, runs, postComments,
     postCommentGroups, posting, postError, dismissFinding,
     postingSelection,
@@ -134,7 +135,18 @@ export default function RunDetail({ run }: { run: Run }) {
         />
 
         {reportError ? (
-          <ErrorNotice message={reportError.message} askAgent />
+          // Nothing re-reads a finished run's report on its own, so offer the
+          // same Try again the draft review bar gives its own failed read.
+          <div>
+            <ErrorNotice message={reportError.message} askAgent />
+            <button
+              onClick={refreshReport}
+              disabled={reportFetching}
+              className="text-xs px-2.5 py-1.5 mt-2 rounded-md border border-border text-muted hover:text-text hover:border-border-strong disabled:opacity-30 cursor-pointer bg-transparent"
+            >
+              {i18nT('apps.codeReviewSage.components.draftReviewActions.try_again')}
+            </button>
+          </div>
         ) : reportLoading ? (
           <ReportSkeleton />
         ) : report?.ready ? (

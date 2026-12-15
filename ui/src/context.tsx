@@ -69,6 +69,9 @@ export interface SageContextValue {
   report: RunReport | null
   reportLoading: boolean
   reportError: Error | null
+  reportFetching: boolean
+  /** Reads the report again: a finished run's report is not polled. */
+  refreshReport: () => void
 
   // --- Thread actions ---
   cancelRun: (runId: string) => void
@@ -610,6 +613,8 @@ export function SageProvider({ children, initialRunId }: {
     report: reportQuery.data ?? null,
     reportLoading: reportQuery.isLoading,
     reportError: (reportQuery.error as Error) ?? null,
+    reportFetching: reportQuery.isFetching,
+    refreshReport: () => { void reportQuery.refetch() },
 
     cancelRun: (runId: string) => cancelMut.mutate(runId),
     cancelling: cancelMut.isPending,
