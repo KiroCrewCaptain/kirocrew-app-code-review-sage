@@ -446,7 +446,11 @@ def build_review_task(change_link: str, *, change_id: str = "", capability: str 
         "line: good-to-ship + reason when there are no 🔴, or not-ready + the "
         "must-fix/design reason otherwise); `files_covered`; `coverage_complete`; "
         "deep_reviewed=true. The driver builds the redacted bodies and posts them "
-        "itself; nothing you write reaches the pull request directly.\n"
+        "itself; nothing you write reaches the pull request directly. "
+        "You do NOT supply the change-identity fields -- schema, version, "
+        "change_id, platform, repo_identity: the driver binds those onto the "
+        "record from the change it is reviewing, so omit them from `record` "
+        "and put only the review content above there.\n"
         "     `headline` is the finding's CONCLUSION in ONE sentence under about 100 "
         "characters: what is actually wrong, stated directly. It is the only line a "
         "reader is guaranteed to see, so it must stand alone — no hedging, no leading "
@@ -516,7 +520,10 @@ def build_review_followup_task(
         + base_digest
         + '", "record": {...}}. '
         "Echo the exact driver-issued capability, change_id, and base_digest. `record` must "
-        "retain every prior finding unchanged and append only new findings.\n"
+        "retain every prior finding unchanged and append only new findings. "
+        "As in the first pass, do NOT supply the change-identity fields "
+        "(schema, version, change_id, platform, repo_identity): the driver binds "
+        "them onto the record from the first-pass record it retains.\n"
         "Do NOT spawn further subagents. Execute; do not ask questions."
     )
 
@@ -1315,12 +1322,15 @@ def run_review(
         # re-read. `read_result` validates the result contract, not who authored the
         # file, so the response envelope this dispatch answered, bound to its
         # capability, is the one source of the record.
+        _target = prepared.get("target") or {}
         rev_rec, response_error = _persist_worker_response(
             review_spawn.get("output"),
             change_id=change_id,
             capability=capability,
             root=root,
             run_id=run_id,
+            platform=_target.get("platform"),
+            repo_identity=_target.get("repo_identity"),
         )
         verdict = str(((rev_rec or {}).get("phase1") or {}).get("gate_verdict", "")).upper()
         if rev_rec is not None:
@@ -1366,12 +1376,17 @@ def run_review(
                 # consumers key on; environment failures are discriminated by
                 # the preflight before any dispatch.
                 rec["skipped_reason"] = "no_review_recorded"
+                # Name the reviewer session that produced nothing, so the run's
+                # error entry can open the transcript that explains WHY the
+                # record never landed -- not just that it is missing.
+                rec["reviewer_session_key"] = followup.chat_key(run_id or "", change_id)
                 progress(
                     change_id,
                     "failed",
                     {
                         "error": response_error or "review produced no result record",
                         "reason": "no_review_recorded",
+                        "session_key": rec["reviewer_session_key"],
                     },
                 )
             else:
@@ -1423,6 +1438,8 @@ def run_review(
                     root=root,
                     run_id=run_id,
                     base_record=base_record,
+                    platform=_target.get("platform"),
+                    repo_identity=_target.get("repo_identity"),
                 )
                 if not followup_error:
                     rev_rec = accepted or base_record

@@ -238,3 +238,210 @@ def test_write_result_bytes_match_indented_dumps(tmp_path):
     record["counts"] = {"red": 1, "yellow": 0}
     path = results.write_result(record, tmp_path / "app", "same-bytes")
     assert path.read_bytes() == json.dumps(record, indent=2).encode("utf-8")
+
+
+# --- Identity-binding regression: the bug the prompt left behind ----------------
+#
+# The prompt's step-7 record field list omits the five change-identity fields
+# (schema, version, change_id, platform, repo_identity), so a model that follows
+# the prompt omits them even though results.REQUIRED_TOP needs all five. The
+# envelope still carries the correct change_id and a verified capability, so the
+# driver -- not the model -- knows the true identity and must bind it onto the
+# record. Without that binding a valid review is discarded with "worker response
+# record names a different change" (record.get('change_id') is None).
+
+
+def _identity_free_record(change_id):
+    """A record a prompt-following model writes: review content, no identity."""
+    record = _record(change_id)
+    for key in ("schema", "version", "change_id", "platform", "repo_identity"):
+        record.pop(key, None)
+    return record
+
+
+def test_binder_fills_omitted_identity_from_driver_values(tmp_path):
+    """An envelope the model produced (identity omitted) is accepted, not discarded.
+
+    The envelope carries the correct change_id and a verified capability, so the
+    driver binds the omitted identity fields and the record validates.
+    """
+    envelope = {
+        "schema": D._RESPONSE_SCHEMA,
+        "version": D._RESPONSE_VERSION,
+        "capability": "issued-token",
+        "change_id": "CR-1",
+        "record": _identity_free_record("CR-1"),
+    }
+    root = tmp_path / "app"
+    rec, error = D._persist_worker_response(
+        json.dumps(envelope),
+        change_id="CR-1",
+        capability="issued-token",
+        root=root,
+        run_id="run-a",
+        platform="github",
+        repo_identity="github.com/o/r",
+    )
+    assert error == "", f"a valid review was discarded: {error!r}"
+    assert rec is not None
+    assert rec["change_id"] == "CR-1"
+    assert rec["schema"] == "code-review-sage-result"
+    assert rec["version"] == 1
+    assert rec["platform"] == "github"
+    assert rec["repo_identity"] == "github.com/o/r"
+    # The on-disk file is keyed by the bound change_id, so it exists and matches.
+    assert results.result_path("CR-1", root, "run-a").exists()
+
+
+def test_record_with_wrong_change_id_is_rejected(tmp_path):
+    """A present-but-wrong change_id is a path-safety failure, not a typo to fill.
+
+    change_id keys the on-disk file (write_result), so a record that names a
+    different change is rejected with the specific message naming both.
+    """
+    record = _identity_free_record("CR-1")
+    record["change_id"] = "CR-OTHER"  # present but wrong
+    envelope = {
+        "schema": D._RESPONSE_SCHEMA,
+        "version": D._RESPONSE_VERSION,
+        "capability": "issued-token",
+        "change_id": "CR-1",
+        "record": record,
+    }
+    rec, error = D._persist_worker_response(
+        json.dumps(envelope),
+        change_id="CR-1",
+        capability="issued-token",
+        root=tmp_path / "app",
+        run_id="run-a",
+        platform="github",
+        repo_identity="github.com/o/r",
+    )
+    assert rec is None
+    assert "names a different change" in error
+    assert "CR-OTHER" in error and "CR-1" in error
+    # It must not write the record under the wrong id.
+    assert not results.result_path("CR-1", tmp_path / "app", "run-a").exists()
+    assert not results.result_path("CR-OTHER", tmp_path / "app", "run-a").exists()
+
+
+def test_driver_records_an_identity_omitted_review(tmp_path):
+    """Driver-level: a prompt-following review lands, not 'no_review_recorded'.
+
+    The conftest fake target is empty, so this supplies its own prepare_workspace
+    that carries platform/repo_identity -- the only path the binder fills.
+    """
+    import threading
+
+    def _prepared(link, change_id, *, run_id=None, root=None):
+        from code_review_sage.sage_lib import store, workspace
+
+        directory = workspace.work_dir(run_id, change_id, root)
+        store.mkdir_refusing_links(directory)
+        return directory, {
+            "change_id": change_id,
+            "link": link,
+            "target": {"platform": "github", "repo_identity": "github.com/o/r"},
+        }
+
+    def dispatch(task, timeout=0):
+        # The model returns review content with NO identity fields.
+        capability = re.search(r'"capability": "([^"]+)"', task).group(1)
+        envelope = {
+            "schema": D._RESPONSE_SCHEMA,
+            "version": D._RESPONSE_VERSION,
+            "capability": capability,
+            "change_id": "CR-1",
+            "record": _identity_free_record("CR-1"),
+        }
+        return {"ok": True, "output": json.dumps(envelope), "error": ""}
+
+    def _poster(_link, _payload):
+        return {"ok": True, "posted_comments": 0, "error": ""}
+
+    out = D.run_review(
+        ["CR-1"],
+        dispatch=dispatch,
+        prepare_workspace=_prepared,
+        poster=_poster,
+        root=tmp_path / "app",
+        run_id="run-a",
+        post=True,
+        concurrency=1,
+        generate_report=False,
+    )
+    rec = out["per_change"][0]
+    assert rec["result_recorded"] is True
+    assert rec["deep_reviewed"] is True
+    assert rec.get("skipped_reason") != "no_review_recorded"
+    persisted = results.read_result("CR-1", tmp_path / "app", "run-a")
+    assert persisted["change_id"] == "CR-1"
+    assert persisted["platform"] == "github"
+    assert persisted["repo_identity"] == "github.com/o/r"
+
+
+def test_coverage_followup_survives_identity_omitted_first_pass(tmp_path):
+    """The coverage follow-up still matches base_digest when the first pass omits identity.
+
+    Binding the first pass flows into base_record (json.loads(json.dumps(...))),
+    so the follow-up's echoed base_digest still matches.
+    """
+    def _prepared(link, change_id, *, run_id=None, root=None):
+        from code_review_sage.sage_lib import store, workspace
+
+        directory = workspace.work_dir(run_id, change_id, root)
+        store.mkdir_refusing_links(directory)
+        return directory, {
+            "change_id": change_id,
+            "link": link,
+            "target": {"platform": "github", "repo_identity": "github.com/o/r"},
+        }
+
+    first = _identity_free_record("CR-1")
+    first["coverage_complete"] = False
+    first["files_covered"] = ["a"]
+    added = {"dimension": "correctness", "severity": "yellow", "file": "b",
+             "line": 2, "snippet": "x", "observation": "o", "consequence": "c",
+             "suggestion": "s"}
+    second = _identity_free_record("CR-1")
+    second["coverage_complete"] = True
+    second["findings"] = [added]
+    second["files_covered"] = ["b"]
+
+    def dispatch(task, timeout=0):
+        capability = re.search(r'"capability": "([^"]+)"', task).group(1)
+        record = second if "INCOMPLETE file coverage" in task else first
+        envelope = {
+            "schema": D._RESPONSE_SCHEMA,
+            "version": D._RESPONSE_VERSION,
+            "capability": capability,
+            "change_id": "CR-1",
+            "record": record,
+        }
+        if "INCOMPLETE file coverage" in task:
+            # Echo back the digest the driver embedded, so the test proves the
+            # follow-up matches whatever the driver computed -- binding and all --
+            # not a digest we recompute from the un-bound record.
+            m = re.search(r"prior-record digest is `([^`]+)`", task)
+            assert m is not None, "follow-up prompt lacks an embedded base digest"
+            envelope["base_digest"] = m.group(1)
+        return {"ok": True, "output": json.dumps(envelope), "error": ""}
+
+    out = D.run_review(
+        ["CR-1"],
+        dispatch=dispatch,
+        prepare_workspace=_prepared,
+        poster=lambda link, payload: {"ok": True, "error": ""},
+        root=tmp_path / "app",
+        run_id="run-a",
+        post=True,
+        concurrency=1,
+        generate_report=False,
+    )
+    rec = out["per_change"][0]
+    assert rec["result_recorded"] is True
+    assert rec["deep_rounds"] == 2
+    persisted = results.read_result("CR-1", tmp_path / "app", "run-a")
+    assert persisted["change_id"] == "CR-1"
+    assert persisted["findings"] == [added]
+    assert persisted["files_covered"] == ["a", "b"]

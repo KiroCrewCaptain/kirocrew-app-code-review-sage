@@ -150,6 +150,8 @@ def _persist_worker_response(
     root: Path | None,
     run_id: str | None,
     base_record: dict | None = None,
+    platform: str | None = None,
+    repo_identity: str | None = None,
 ) -> tuple[dict | None, str]:
     """Validate a bound worker envelope, publish its record, and return it.
 
@@ -157,6 +159,11 @@ def _persist_worker_response(
     back: the run-scoped path stays writable by every dispatched worker, so a
     re-read is an unauthenticated second chance for a sibling to substitute
     its own file for the one this envelope authorised.
+
+    ``platform`` and ``repo_identity`` are the driver-known identity fields the
+    record omits (the model is asked for review content, not change identity);
+    the binder below fills them so a valid review is not discarded for a missing
+    field.
     """
     if not isinstance(response, str):
         return None, "worker response is missing"
@@ -188,8 +195,28 @@ def _persist_worker_response(
     record = envelope.get("record")
     if not isinstance(record, dict):
         return None, "worker response record must be an object"
-    if record.get("change_id") != change_id:
-        return None, "worker response record names a different change"
+    # The model is asked for review CONTENT, not change identity: the record
+    # omits schema/version/change_id/platform/repo_identity even though the
+    # contract (``results.REQUIRED_TOP``) requires all five. The driver knows the
+    # true identity, so the missing fields are bound onto the record -- a valid
+    # review must not be discarded for a field the prompt never asked for.
+    # Presence is captured BEFORE binding: a field the record already carries must
+    # MATCH the driver's value. ``change_id`` in particular keys the on-disk file
+    # (``write_result``), so a mismatched value is a path-safety failure, not a
+    # typo to fill.
+    record = dict(record)
+    if "change_id" in record and record["change_id"] != change_id:
+        return None, (
+            "worker response record names a different change "
+            f"(record names {record['change_id']!r}, expected {change_id!r})"
+        )
+    record.setdefault("change_id", change_id)
+    record.setdefault("schema", results.RESULT_SCHEMA)
+    record.setdefault("version", results.RESULT_VERSION)
+    if platform is not None:
+        record.setdefault("platform", platform)
+    if repo_identity is not None:
+        record.setdefault("repo_identity", repo_identity)
     errors = results.validate_result(record)
     if errors:
         # The validator interpolates the record's own key names (phase1.<k>,

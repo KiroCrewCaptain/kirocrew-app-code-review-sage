@@ -24,6 +24,14 @@ read_bytes_nofollow = _host.sdk("read_bytes_nofollow")
 # entries. The write itself is atomic; this guards the read+merge before it.
 _REVIEWED_LOCK = threading.Lock()
 
+# The result-record envelope the driver binds onto a worker record when the
+# worker omits the change-identity fields (which are the driver's, not the
+# model's). Distinct from the response envelope's own schema (in
+# ``worker_response``): this is the SCHEMA OF THE RECORD, the value the
+# validator and the on-disk contract agree on.
+RESULT_SCHEMA = "code-review-sage-result"
+RESULT_VERSION = 1
+
 REQUIRED_TOP = ("schema", "version", "change_id", "platform", "repo_identity", "phase1")
 REQUIRED_PHASE1 = ("gate_verdict", "design_risk", "criticality")
 VALID_VERDICTS = {"PASS", "CONCERNS", "BLOCK"}
