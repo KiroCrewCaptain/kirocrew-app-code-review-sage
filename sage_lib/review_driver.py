@@ -439,7 +439,13 @@ def build_review_task(change_link: str, *, change_id: str = "", capability: str 
         + '", "change_id": "'
         + change_id
         + '", "record": {...}}. The exact capability and change_id above are '
-        "driver-issued and must be echoed exactly. Put the complete result record in `record`: "
+        "driver-issued and must be echoed exactly. Put the complete result record in `record`. "
+        "Its TOP-LEVEL keys are `schema` (\"code-review-sage-result\"), `version` (1), "
+        "`change_id` (the id above), `platform` (\"github\"), `repo_identity` "
+        "(\"<host>/<owner>/<repo>\" of the change link), `phase1`, `blast_radius`, "
+        "`findings`, `counts`, `ship_summary`, `files_covered`, `coverage_complete`, "
+        "`deep_reviewed`. `blast_radius` is an OBJECT at the top level of `record`, "
+        "never inside `phase1`; phase1 holds only strings: "
         "phase1 (gate_verdict, design_risk, criticality, design_headline, problem, "
         "why_it_matters, solution_assessment) + blast_radius; `findings` (each with "
         "file, line, severity 🔴/🟡, dimension, headline, observation, consequence, "
@@ -1322,6 +1328,7 @@ def run_review(
             capability=capability,
             root=root,
             run_id=run_id,
+            prepared=prepared,
         )
         verdict = str(((rev_rec or {}).get("phase1") or {}).get("gate_verdict", "")).upper()
         if rev_rec is not None:
