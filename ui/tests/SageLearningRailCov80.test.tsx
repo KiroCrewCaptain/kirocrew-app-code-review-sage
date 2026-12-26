@@ -31,6 +31,7 @@ vi.mock('../src/context', async importOriginal => {
 
 import { sageApi } from '../src/api'
 import LearningRail from '../src/components/LearningRail'
+import { i18nT } from '../src/i18n'
 
 const api = sageApi as unknown as Record<string, ReturnType<typeof vi.fn>>
 
@@ -249,5 +250,17 @@ describe('LearningRail delete', () => {
     await userEvent.click(await screen.findByRole('button', { name: /Delete namespace zzz-team/i }))
     await userEvent.click(screen.getAllByRole('button', { name: /^Delete$/ })[0])
     expect(await screen.findByText('zzz delete refused')).toBeInTheDocument()
+  })
+
+  it('explains a delete kept for the owner of the computer', async () => {
+    api.deleteNamespace.mockRejectedValue(Object.assign(
+      new Error('owner authorization required'), { code: 'owner_only' },
+    ))
+    mount()
+    await userEvent.click(await screen.findByRole('button', { name: /Delete namespace zzz-team/i }))
+    await userEvent.click(screen.getAllByRole('button', { name: /^Delete$/ })[0])
+    expect(await screen.findByText(i18nT('apps.codeReviewSage.components.learningRail.owner_only'))).toBeInTheDocument()
+    expect(screen.queryByText('owner authorization required')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Read namespace zzz-team/i })).toBeInTheDocument()
   })
 })

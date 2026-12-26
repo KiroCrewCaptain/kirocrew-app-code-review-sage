@@ -64,8 +64,9 @@ async def _handle_namespaces(request: web.Request) -> web.Response:
             logger.warning("namespace list failed: %s", exc, exc_info=True)
             return web.json_response({"namespaces": [], "active": ["default"]})
 
+    # What a delete destroys, nothing restores, so it is the machine owner's alone.
     owner_denied = await require_owner_dashboard_request(
-        request, "code_review_sage.namespaces_write"
+        request, "code_review_sage.namespaces_write", host_only=request.method == "DELETE"
     )
     if owner_denied is not None:
         return owner_denied

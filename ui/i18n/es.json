@@ -136,6 +136,7 @@
           "new_namespace": "Nuevo namespace",
           "new_namespace_2": "new-namespace",
           "new_namespace_name": "Nombre del nuevo namespace",
+          "owner_only": "Solo el propietario de este Kiro Crew puede hacer esto.",
           "pattern_many": "{{count}} patrones",
           "pattern_one": "{{count}} patrón",
           "pattern_other": "{{count}} patrones",

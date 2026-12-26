@@ -112,18 +112,32 @@ def owner_denied() -> web.Response:
     )
 
 
-async def require_owner(request: web.Request, operation: str) -> web.StreamResponse | None:
+#: The level from which ``ctx.require_owner`` takes ``host_only``. The app runs below it.
+HOST_ONLY_SDK_LEVEL = 115
+
+
+async def require_owner(
+    request: web.Request, operation: str, *, host_only: bool = False
+) -> web.StreamResponse | None:
     """``None`` when the caller is the dashboard owner, else the refusal to return.
 
     The gate is the bound context's ``require_owner``. *operation* may carry the
     built-in's ``code_review_sage.`` prefix; the host prefixes the app's own name
     when it audits a denial, so that prefix is dropped. No context, or a context
     without the seam, refuses everyone, the owner included.
+
+    *host_only* asks for the machine's owner alone. A gateway below
+    :data:`HOST_ONLY_SDK_LEVEL` does not know the argument and gets the plain call. That
+    is on purpose: a refusal there would take the action from its owner too.
     """
-    gate = getattr(bound(), "require_owner", None)
+    ctx = bound()
+    gate = getattr(ctx, "require_owner", None)
     if not callable(gate):
         return owner_denied()
-    return await gate(request, operation.removeprefix(_LEGACY_OPERATION_PREFIX))
+    verb = operation.removeprefix(_LEGACY_OPERATION_PREFIX)
+    if host_only and _lib_host.sdk_level(ctx) >= HOST_ONLY_SDK_LEVEL:
+        return await gate(request, verb, host_only=True)
+    return await gate(request, verb)
 
 
 # ── audit (ctx.audit) ───────────────────────────────────────────────────────
