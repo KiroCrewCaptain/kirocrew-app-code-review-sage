@@ -130,6 +130,7 @@
           "new_namespace": "新しい名前空間",
           "new_namespace_2": "new-namespace",
           "new_namespace_name": "新しい名前空間の名前",
+          "owner_only": "この操作は、このKiro Crewの所有者だけが行えます。",
           "pattern_other": "{{count}} 件のパターン",
           "pending_count_other": "{{count}} 件保留中",
           "read_namespace": "名前空間 {{name}} を読む"

@@ -133,6 +133,7 @@
           "new_namespace": "Neuer Namespace",
           "new_namespace_2": "new-namespace",
           "new_namespace_name": "Name des neuen Namespace",
+          "owner_only": "Das kann nur der Besitzer dieses Kiro Crew tun.",
           "pattern_one": "{{count}} Muster",
           "pattern_other": "{{count}} Muster",
           "pending_count_one": "{{count}} ausstehend",

@@ -130,6 +130,7 @@
           "new_namespace": "새 네임스페이스",
           "new_namespace_2": "new-namespace",
           "new_namespace_name": "새 네임스페이스 이름",
+          "owner_only": "이 Kiro Crew의 소유자만 할 수 있습니다.",
           "pattern_other": "패턴 {{count}}개",
           "pending_count_other": "{{count}}개 보류 중",
           "read_namespace": "네임스페이스 {{name}} 읽기"

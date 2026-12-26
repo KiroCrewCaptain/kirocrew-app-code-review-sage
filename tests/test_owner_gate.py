@@ -218,6 +218,40 @@ async def test_non_owner_get_routes_unchanged(path, handler, bound_ctx):
     assert calls == []
 
 
+_TEAMMATE = "sage-teammate"
+
+
+@pytest.mark.parametrize(
+    ("level", "method", "user", "reached"),
+    [
+        (115, "DELETE", _OWNER, ["delete_namespace"]),
+        (115, "DELETE", _TEAMMATE, []),
+        (115, "POST", _TEAMMATE, ["create_namespace"]),
+        (114, "DELETE", _OWNER, ["delete_namespace"]),
+        (114, "DELETE", _TEAMMATE, ["delete_namespace"]),
+    ],
+)
+@pytest.mark.asyncio
+async def test_deleting_a_namespace_is_the_machine_owners_where_the_host_can_tell(
+    level, method, user, reached, bound_ctx
+):
+    """A host at 115 can tell a teammate from the machine's owner; an older one cannot."""
+
+    async def gate(request, _operation, **scope):
+        assert level >= 115 or not scope, "a host below 115 does not know the argument"
+        if request["user"] == _TEAMMATE and scope.get("host_only"):
+            return web.json_response({"code": "owner_only"}, status=403)
+        return None
+
+    bound_ctx.sdk_level = level
+    bound_ctx.require_owner = gate
+    status, payload, calls = await _call(
+        method, "/namespaces", "_handle_namespaces", {"name": "team"}, {"X-Test-User": user}, bound_ctx
+    )
+    assert status == (200 if reached else 403), payload
+    assert calls == reached
+
+
 def test_every_mutating_route_is_in_the_table() -> None:
     """A route added to the registration table is gated here, or this fails."""
     routes = _load_routes()

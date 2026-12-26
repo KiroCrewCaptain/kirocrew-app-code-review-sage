@@ -170,7 +170,8 @@ repositories stay in the menu at the top of the page.
   what the reviewer has learned are in
   `~/.kiro/crew/apps/code-review-sage/data/` (under the folder you chose for
   Kiro Crew's data, if you moved it). The reviewer's own sessions are kept with
-  your other agent sessions.
+  your other agent sessions. From Kiro Crew 0.19.0 on, only the owner of the
+  machine can delete a namespace of what the reviewer has learned.
 - **What goes over the internet:** the reviewer uses the same AI model as the
   rest of your Kiro Crew and reads the pull requests through your `gh` sign-in.
   Nothing is written to GitHub unless you send a finding or turn on automatic

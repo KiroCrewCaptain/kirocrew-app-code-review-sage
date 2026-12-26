@@ -116,14 +116,17 @@ _POST_TASK_PREFIX = "code-review-sage-post-"
 _ADOPTED: dict[asyncio.Task, bool] = {}  # type: ignore[type-arg]
 
 
-async def require_owner_dashboard_request(request: web.Request, operation: str) -> Any:
+async def require_owner_dashboard_request(
+    request: web.Request, operation: str, *, host_only: bool = False
+) -> Any:
     """The host's owner gate (``ctx.require_owner``), under the built-in's name.
 
     The parts call it with the built-in's ``code_review_sage.<verb>`` operation
     names; ``_host.require_owner`` drops that prefix, because the host prefixes
-    the app's own. A gateway without the seam refuses every caller.
+    the app's own. A gateway without the seam refuses every caller. *host_only* asks
+    for the machine's owner alone.
     """
-    return await _host.require_owner(request, operation)
+    return await _host.require_owner(request, operation, host_only=host_only)
 
 
 def sel() -> Any:

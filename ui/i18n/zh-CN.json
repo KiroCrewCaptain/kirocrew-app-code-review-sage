@@ -130,6 +130,7 @@
           "new_namespace": "新建 namespace",
           "new_namespace_2": "new-namespace",
           "new_namespace_name": "新 namespace 的名称",
+          "owner_only": "只有这个 Kiro Crew 的所有者才能执行此操作。",
           "pattern_other": "{{count}} 条模式",
           "pending_count_other": "{{count}} 个待处理",
           "read_namespace": "查看 namespace {{name}}"

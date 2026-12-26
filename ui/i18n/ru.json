@@ -139,6 +139,7 @@
           "new_namespace": "Новый namespace",
           "new_namespace_2": "new-namespace",
           "new_namespace_name": "Имя нового namespace",
+          "owner_only": "Это может сделать только владелец этого Kiro Crew.",
           "pattern_few": "{{count}} шаблона",
           "pattern_many": "{{count}} шаблонов",
           "pattern_one": "{{count}} шаблон",

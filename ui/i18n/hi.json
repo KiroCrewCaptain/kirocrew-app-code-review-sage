@@ -133,6 +133,7 @@
           "new_namespace": "नया namespace",
           "new_namespace_2": "new-namespace",
           "new_namespace_name": "नए namespace का नाम",
+          "owner_only": "केवल इस Kiro Crew का मालिक ही यह कर सकता है।",
           "pattern_one": "{{count}} पैटर्न",
           "pattern_other": "{{count}} पैटर्न",
           "pending_count_one": "{{count}} बाकी",

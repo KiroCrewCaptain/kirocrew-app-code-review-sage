@@ -21,11 +21,13 @@ import { guideCaution } from '../hostSdk'
  *  English is for logs. The name is the namespace's folder, so it stays a
  *  lowercase Latin slug on purpose, and `char` names what stopped it. A refused
  *  letter is shown with its script and code point, because a Cyrillic or Greek
- *  capital renders exactly like the Latin one the rule allows. Read off the
+ *  capital renders exactly like the Latin one the rule allows. `owner_only` (a
+ *  delete is the machine owner's alone) is explained too. Read off the
  *  error's fields rather than `instanceof SageApiError`, so the copy does not
  *  depend on which module instance threw. */
 function errorText(err: Error): string {
   const { code, char } = err as Error & { code?: unknown; char?: unknown }
+  if (code === 'owner_only') return i18nT('apps.codeReviewSage.components.learningRail.owner_only')
   if (code !== 'invalid_namespace_name') return err.message
   if (typeof char !== 'string' || !char) {
     return i18nT('apps.codeReviewSage.components.learningRail.invalid_namespace_name')
