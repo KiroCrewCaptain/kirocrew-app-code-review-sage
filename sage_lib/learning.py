@@ -347,9 +347,12 @@ def parse_patterns(md: str) -> list[dict]:
     lines from the old format are ignored, so existing files keep parsing
     cleanly until the next consolidation rewrites them lean. Only those two
     labels are skipped: guidance that merely opens in bold is guidance, and
-    dropping it would also make two different rules look equivalent."""
+    dropping it would also make two different rules look equivalent.
+
+    A leading byte-order mark is not content: a hand edit saved by Notepad or
+    PowerShell 5.1 starts with one, and it would hide the first heading."""
     out: list[dict] = []
-    for block in re.split(r"^(?=### )", md or "", flags=re.M):
+    for block in re.split(r"^(?=### )", (md or "").removeprefix("\ufeff"), flags=re.M):
         if not block.startswith("### "):
             continue
         lines = block.splitlines()
@@ -511,7 +514,8 @@ def _coalesce(existing: str, p: dict) -> str | None:
     Returns None when nothing is equivalent. The new pattern's key is taken from
     what it would look like ON DISK (rendered, then parsed), so the comparison
     sees the same normalisation a later load applies. Only the matching block's
-    header line changes; every other byte, including hand curation, is kept."""
+    header line changes; every other byte, including hand curation, is kept,
+    except a leading byte-order mark, which would hide the first heading."""
     rendered = parse_patterns(render_pattern(p))
     # Coalesce only what survives the round trip intact. A count bump stores
     # nothing of the new learning, so if parsing would lose or reshape any of
@@ -525,7 +529,7 @@ def _coalesce(existing: str, p: dict) -> str | None:
             or new["guidance"] != " ".join(str(p.get("guidance") or "").split())
             or new["scope"] != p["scope"] or new["impact"] != p["impact"]):
         return None
-    blocks = re.split(r"^(?=### )", existing, flags=re.M)
+    blocks = re.split(r"^(?=### )", existing.removeprefix("\ufeff"), flags=re.M)
     for i, block in enumerate(blocks):
         parsed = parse_patterns(block) if block.startswith("### ") else []
         if not parsed or parsed[0]["key"] != new["key"]:
