@@ -38,6 +38,47 @@ class TestRenderParse(unittest.TestCase):
         self.assertNotIn("**Example", md)
 
 
+class TestByteOrderMark(unittest.TestCase):
+    """A pattern file saved as UTF-8 with a byte-order mark keeps its first pattern."""
+
+    TWO = (
+        "### Prefer X <!-- scope:common --> <!-- impact:high --> <!-- seen:3 -->\n"
+        "**Symptom (old):** dropped\n"
+        "use X\n\n"
+        "### Avoid Y <!-- scope:common --> <!-- impact:medium -->\n"
+        "**Example:** dropped\n"
+        "not Y\n"
+    )
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        store.ensure_layout(self.root)
+
+    def _write(self, path: Path, text: str, *, bom: bool) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes((b"\xef\xbb\xbf" if bom else b"") + text.encode("utf-8"))
+
+    def test_consolidated_file_reads_the_same_with_and_without_a_bom(self):
+        for lead in ("", "# Learned patterns\n\n"):
+            with self.subTest(lead=lead):
+                path = L.common_file(self.root)
+                self._write(path, lead + self.TWO, bom=False)
+                plain = L.list_patterns(root=self.root)
+                self._write(path, lead + self.TWO, bom=True)
+                self.assertEqual(L.list_patterns(root=self.root), plain)
+                self.assertEqual([p["title"] for p in plain], ["Prefer X", "Avoid Y"])
+                self.assertEqual([p["seen"] for p in plain], [3, 1])
+                self.assertEqual([p["guidance"] for p in plain], ["use X", "not Y"])
+
+    def test_a_repeat_of_the_first_staged_pattern_is_counted_not_appended(self):
+        again = _pattern("Reset guard flags", scope="common", repo=None)
+        self._write(L.candidate_file(self.root), L.render_pattern(again) + "\n", bom=True)
+        result = L.stage_learning(again, "fix_introduce", self.root)
+        self.assertTrue(result["coalesced"])
+        self.assertEqual([p["seen"] for p in L.list_candidate(self.root)], [2])
+
+
 class TestStaging(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
